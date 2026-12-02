@@ -1202,11 +1202,18 @@ void sorted_order(column_view const& input,
       static_cast<std::int64_t>(valid_size) <=
       static_cast<std::int64_t>(finish.segments) * cub_pos_key_avg_span_limit;
 
+    // Frees the finish metadata that the comparator no longer needs so the merge scratch can
+    // reuse its memory. `ordered_prefix_bytes` aliases either `final_prefix_bytes` (one segment)
+    // or `final_ends` (several segments with mixed depths); that array must outlive the sort.
     auto const release_dead_metadata = [&](bool free_keys_out) {
-      run_endpoints      = rmm::device_uvector<size_type>(0, stream, temp_mr);
-      final_begins       = rmm::device_uvector<size_type>(0, stream, temp_mr);
-      final_prefix_bytes = rmm::device_uvector<size_type>(0, stream, temp_mr);
-      if (uniform_prefix) { final_ends = rmm::device_uvector<size_type>(0, stream, temp_mr); }
+      run_endpoints = rmm::device_uvector<size_type>(0, stream, temp_mr);
+      final_begins  = rmm::device_uvector<size_type>(0, stream, temp_mr);
+      if (ordered_prefix_bytes != final_prefix_bytes.data()) {
+        final_prefix_bytes = rmm::device_uvector<size_type>(0, stream, temp_mr);
+      }
+      if (ordered_prefix_bytes != final_ends.data()) {
+        final_ends = rmm::device_uvector<size_type>(0, stream, temp_mr);
+      }
       if (free_keys_out) { keys_out = rmm::device_uvector<std::uint64_t>(0, stream, temp_mr); }
     };
 
