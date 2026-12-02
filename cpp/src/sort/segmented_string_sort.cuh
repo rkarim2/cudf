@@ -24,18 +24,19 @@
 
 #include <cooperative_groups.h>
 #include <cub/block/block_reduce.cuh>
+#include <cub/device/device_merge_sort.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_segmented_sort.cuh>
+#include <cuda/__execution/tune.h>
 #include <cuda/pipeline>
+#include <cuda/std/execution>
+#include <cuda/std/tuple>
 #include <thrust/copy.h>
-#include <thrust/count.h>
 #include <thrust/fill.h>
-#include <thrust/functional.h>
-#include <thrust/scan.h>
+#include <thrust/iterator/zip_iterator.h>
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
-#include <thrust/transform_reduce.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -49,14 +50,14 @@
 namespace cudf::detail {
 namespace segmented_string_sort {
 
-constexpr size_type comparison_chunk_size   = 512;
-constexpr size_type radix_prefix_bytes      = sizeof(std::uint64_t);
-constexpr size_type maximum_string_size     = std::numeric_limits<size_type>::max();
-constexpr size_type invalid_index           = -1;
-constexpr size_type shuffle_block_size      = 256;
-constexpr size_type strings_per_shuffle_cta = 2048;
-constexpr size_type shuffle_copy_bytes      = 2048;
-constexpr size_type shuffle_pipeline_stages = 2;
+constexpr size_type radix_prefix_bytes         = sizeof(std::uint64_t);
+constexpr size_type maximum_string_size        = std::numeric_limits<size_type>::max();
+constexpr size_type invalid_index              = -1;
+constexpr size_type shuffle_block_size         = 256;
+constexpr size_type strings_per_shuffle_cta    = 2048;
+constexpr size_type shuffle_copy_bytes         = 2048;
+constexpr size_type shuffle_pipeline_stages    = 2;
+constexpr size_type cub_pos_key_avg_span_limit = 2048;
 
 __device__ constexpr std::uint64_t byte_swap(std::uint64_t value)
 {
@@ -68,6 +69,7 @@ __device__ constexpr std::uint64_t byte_swap(std::uint64_t value)
 struct finish_counts {
   size_type segments{};
   size_type rows{};
+  size_type non_default_prefix{};
 };
 
 struct refinement_counts {
@@ -321,8 +323,9 @@ CUDF_KERNEL void classify_tied_runs(remaining_bounds const* bounds,
   final_begins[slot]       = begin;
   final_ends[slot]         = end;
   final_prefix_bytes[slot] = proven_prefix;
-  atomicAdd(&finish->rows, end - begin);
+  if (proven_prefix != radix_prefix_bytes) { finish->non_default_prefix = 1; }
   if (trace) {
+    atomicAdd(&finish->rows, end - begin);
     atomicAdd(&refinement->finish_runs, size_type{1});
     atomicAdd(&refinement->finish_rows, end - begin);
   }
@@ -458,6 +461,41 @@ CUDF_KERNEL __launch_bounds__(shuffle_block_size) void make_first_keys(Offset co
 }
 
 template <typename Offset>
+__device__ inline std::uint64_t load_prefix_word(char const* chars,
+                                                 Offset start,
+                                                 size_type rem_bytes,
+                                                 Offset chars_limit)
+{
+  auto const key_size = min(radix_prefix_bytes, rem_bytes);
+  if (key_size == 0) { return 0; }
+  if (key_size == radix_prefix_bytes) {
+    auto const aligned_start = start & ~Offset{radix_prefix_bytes - 1};
+    auto const shift         = static_cast<unsigned int>((start - aligned_start) * 8);
+    auto const* words        = reinterpret_cast<std::uint64_t const*>(chars + aligned_start);
+    auto native_word         = words[0] >> shift;
+    if (shift != 0) {
+      // Reading a complete aligned word is safe only inside the chars allocation; a final
+      // misaligned string may require tail-byte loads instead of overreading past chars_limit.
+      if (chars_limit - aligned_start >= Offset{2 * radix_prefix_bytes}) {
+        native_word |= words[1] << (64 - shift);
+      } else {
+        auto const loaded = radix_prefix_bytes - static_cast<size_type>(shift / 8);
+        for (auto byte = loaded; byte < radix_prefix_bytes; ++byte) {
+          native_word |= std::uint64_t{static_cast<unsigned char>(chars[start + byte])}
+                         << (8 * byte);
+        }
+      }
+    }
+    return byte_swap(native_word);
+  }
+  std::uint64_t key = 0;
+  for (size_type byte = 0; byte < key_size; ++byte) {
+    key = (key << 8) | static_cast<unsigned char>(chars[start + byte]);
+  }
+  return key << (8 * (radix_prefix_bytes - key_size));
+}
+
+template <typename Offset>
 CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
                                       char const* chars,
                                       size_type strings_offset,
@@ -467,11 +505,12 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
                                       size_type num_runs,
                                       std::uint64_t* keys,
                                       std::uint8_t* byte_counts,
-                                      size_type size,
+                                      size_type valid_size,
+                                      size_type col_size,
                                       size_type byte_offset)
 {
   auto const block_begin = static_cast<size_type>(blockIdx.x) * strings_per_shuffle_cta;
-  auto const block_rows  = min(strings_per_shuffle_cta, size - block_begin);
+  auto const block_rows  = min(strings_per_shuffle_cta, valid_size - block_begin);
   auto const block_end   = block_begin + block_rows;
   auto const lane        = static_cast<size_type>(threadIdx.x);
   auto const threads     = static_cast<size_type>(blockDim.x);
@@ -519,6 +558,7 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
   }
   __syncthreads();
 
+  auto const chars_limit = offsets[strings_offset + col_size];
   for (auto local_row = lane; local_row < block_rows; local_row += threads) {
     auto const position = block_begin + local_row;
     if (num_runs > 0 && find_run_slot(position,
@@ -530,38 +570,10 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
     auto const row       = block_indices[local_row];
     auto const row_begin = offsets[strings_offset + row];
     auto const row_end   = offsets[strings_offset + row + 1];
-    auto const remaining =
-      row_end - row_begin > byte_offset ? row_end - row_begin - byte_offset : 0;
-    byte_counts[row]    = static_cast<std::uint8_t>(min(Offset{radix_prefix_bytes + 1}, remaining));
-    auto const key_size = min(Offset{radix_prefix_bytes}, remaining);
-    auto key            = std::uint64_t{0};
-    if (key_size == radix_prefix_bytes) {
-      auto const start         = row_begin + byte_offset;
-      auto const aligned_start = start & ~Offset{radix_prefix_bytes - 1};
-      auto const shift         = static_cast<unsigned int>((start - aligned_start) * 8);
-      auto const* words        = reinterpret_cast<std::uint64_t const*>(chars + aligned_start);
-      auto native_word         = words[0] >> shift;
-      if (shift != 0) {
-        // Reading a complete aligned word is safe only inside the chars allocation. A final
-        // misaligned string may require a few tail-byte loads instead of the reference's overread.
-        if (offsets[strings_offset + size] - aligned_start >= 2 * radix_prefix_bytes) {
-          native_word |= words[1] << (64 - shift);
-        } else {
-          auto const loaded_bytes = radix_prefix_bytes - shift / 8;
-          for (auto byte = loaded_bytes; byte < radix_prefix_bytes; ++byte) {
-            native_word |= std::uint64_t{static_cast<unsigned char>(chars[start + byte])}
-                           << (8 * byte);
-          }
-        }
-      }
-      key = byte_swap(native_word);
-    } else {
-      for (Offset byte = 0; byte < key_size; ++byte) {
-        key = (key << 8) | static_cast<unsigned char>(chars[row_begin + byte_offset + byte]);
-      }
-      if (key_size > 0) { key <<= 8 * (radix_prefix_bytes - key_size); }
-    }
-    keys[position] = key;
+    auto const remaining = static_cast<size_type>(
+      row_end - row_begin > byte_offset ? row_end - row_begin - byte_offset : Offset{0});
+    byte_counts[row] = static_cast<std::uint8_t>(min(radix_prefix_bytes + 1, remaining));
+    keys[position]   = load_prefix_word(chars, row_begin + byte_offset, remaining, chars_limit);
   }
 }
 
@@ -575,211 +587,167 @@ struct null_row_predicate {
   column_device_view strings;
 };
 
-struct comparison_value {
-  size_type row;
-  size_type bytes;
-  char const* data;
+/**
+ * @brief Marks segment begin/end transitions so an inclusive sum produces the encoded segment
+ * prefix per valid element:
+ * - Elements inside 1-based segment `k` (`k = 1..F`) receive `(k << 1)` (even).
+ * - Non-segment elements after segment `k` (or `k = 0` before segment 1) receive `(k << 1) + 1`
+ *   (odd).
+ */
+CUDF_KERNEL void mark_finish_segment_boundaries(size_type const* final_begins,
+                                                size_type const* final_ends,
+                                                size_type num_segments,
+                                                size_type valid_size,
+                                                std::uint32_t* diff)
+{
+  auto const seg = cudf::detail::grid_1d::global_thread_id();
+  if (seg == 0) { atomicAdd(&diff[0], std::uint32_t{1}); }
+  if (seg >= num_segments) { return; }
+  atomicAdd(&diff[final_begins[seg]], std::uint32_t{1});
+  auto const end = final_ends[seg];
+  if (end < valid_size) { atomicAdd(&diff[end], std::uint32_t{1}); }
+}
+
+struct alignas(8) cub_finish_pos_key {
+  std::uint32_t seg_prefix;
+  size_type pos;
+};
+static_assert(sizeof(cub_finish_pos_key) == 8);
+
+using cub_finish_zip_key = cuda::std::tuple<std::uint64_t, std::uint32_t, size_type>;
+static_assert(sizeof(cub_finish_zip_key) == 16);
+
+struct cub_pos_key_policy_selector {
+  [[nodiscard]] __host__ __device__ constexpr auto operator()(cuda::compute_capability) const
+    -> cub::MergeSortPolicy
+  {
+    return {256,
+            4,
+            cub::BLOCK_LOAD_WARP_TRANSPOSE,
+            cub::LOAD_DEFAULT,
+            cub::BLOCK_STORE_WARP_TRANSPOSE};
+  }
 };
 
-template <typename Offset>
-__device__ comparison_value load_comparison_value(size_type row,
-                                                  size_type known_prefix_bytes,
-                                                  Offset const* offsets,
-                                                  char const* chars)
+template <bool write_pos_keys, bool uniform_prefix, typename Offset>
+CUDF_KERNEL void build_cub_finish_keys(std::uint32_t const* segment_prefixes,
+                                       size_type const* indices,
+                                       size_type valid_size,
+                                       size_type col_size,
+                                       size_type uniform_prefix_bytes,
+                                       size_type const* segment_prefix_bytes,
+                                       Offset const* offsets,
+                                       char const* chars,
+                                       std::uint64_t* sfx_keys,
+                                       cub_finish_pos_key* pos_keys)
 {
-  if (row == invalid_index) { return {row, 0, nullptr}; }
-  auto const begin = offsets[row];
-  auto const bytes = static_cast<size_type>(offsets[row + 1] - begin) - known_prefix_bytes;
-  return {row, bytes, chars + begin + known_prefix_bytes};
+  auto const pos = cudf::detail::grid_1d::global_thread_id();
+  if (pos >= valid_size) { return; }
+  auto const seg = segment_prefixes[pos];
+  if constexpr (write_pos_keys) { pos_keys[pos] = {seg, static_cast<size_type>(pos)}; }
+  if ((seg & std::uint32_t{1}) != 0) { return; }
+
+  auto const row = indices[pos];
+  auto const known_prefix =
+    uniform_prefix ? uniform_prefix_bytes
+                   : segment_prefix_bytes[static_cast<size_type>((seg >> 1) - 1)];
+  auto const begin       = offsets[row];
+  auto const rem_bytes   = static_cast<size_type>(offsets[row + 1] - begin) - known_prefix;
+  auto const chars_limit = offsets[col_size];
+  sfx_keys[pos]          = load_prefix_word(chars, begin + known_prefix, rem_bytes, chars_limit);
 }
 
-template <bool ascending>
-__device__ bool stable_valid_string_less(comparison_value lhs, comparison_value rhs)
+CUDF_KERNEL void gather_cub_finish_rows(cub_finish_pos_key const* pos_keys,
+                                        size_type const* orig_indices,
+                                        size_type valid_size,
+                                        size_type* out_rows)
 {
-  // Equal byte bounds give the existing comparator one loop limit, matching the source's finish.
-  auto const common_bytes = min(lhs.bytes, rhs.bytes);
-  auto const comparison =
-    string_view{lhs.data, common_bytes}.compare(string_view{rhs.data, common_bytes});
-  if (comparison != 0) { return ascending ? comparison < 0 : comparison > 0; }
-  if (lhs.bytes != rhs.bytes) { return ascending ? lhs.bytes < rhs.bytes : lhs.bytes > rhs.bytes; }
-  return lhs.row < rhs.row;
-}
-
-template <bool ascending>
-__device__ bool stable_string_less(comparison_value lhs, comparison_value rhs)
-{
-  if (lhs.row == invalid_index) { return false; }
-  if (rhs.row == invalid_index) { return true; }
-  return stable_valid_string_less<ascending>(lhs, rhs);
-}
-
-CUDF_KERNEL void compute_finish_chunk_counts(size_type const* final_begins,
-                                             size_type const* final_ends,
-                                             size_type num_segments,
-                                             size_type* chunk_counts)
-{
-  auto const segment = cudf::detail::grid_1d::global_thread_id();
-  if (segment >= num_segments) { return; }
-  auto const length     = final_ends[segment] - final_begins[segment];
-  chunk_counts[segment] = length / comparison_chunk_size + (length % comparison_chunk_size != 0);
-}
-
-CUDF_KERNEL void compute_total_finish_chunks(size_type const* chunk_offsets,
-                                             size_type const* chunk_counts,
-                                             size_type num_segments,
-                                             size_type* total_chunks)
-{
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    *total_chunks = chunk_offsets[num_segments - 1] + chunk_counts[num_segments - 1];
-  }
-}
-
-CUDF_KERNEL void expand_finish_chunks(size_type const* final_begins,
-                                      size_type const* final_ends,
-                                      size_type const* final_prefix_bytes,
-                                      size_type const* chunk_offsets,
-                                      size_type num_segments,
-                                      size_type* chunk_begins,
-                                      size_type* chunk_sizes,
-                                      size_type* chunk_run_offsets,
-                                      size_type* chunk_run_counts,
-                                      size_type* chunk_prefix_bytes)
-{
-  auto const segment = cudf::detail::grid_1d::global_thread_id();
-  if (segment >= num_segments) { return; }
-  auto const run_begin  = final_begins[segment];
-  auto const run_length = final_ends[segment] - run_begin;
-  auto const run_offset = chunk_offsets[segment];
-  auto const chunk_count =
-    run_length / comparison_chunk_size + (run_length % comparison_chunk_size != 0);
-  for (size_type chunk = 0; chunk < chunk_count; ++chunk) {
-    auto const slot          = run_offset + chunk;
-    auto const begin         = run_begin + chunk * comparison_chunk_size;
-    chunk_begins[slot]       = begin;
-    chunk_sizes[slot]        = min(comparison_chunk_size, final_ends[segment] - begin);
-    chunk_run_offsets[slot]  = run_offset;
-    chunk_run_counts[slot]   = chunk_count;
-    chunk_prefix_bytes[slot] = final_prefix_bytes[segment];
-  }
+  auto const idx = cudf::detail::grid_1d::global_thread_id();
+  if (idx >= valid_size) { return; }
+  out_rows[idx] = orig_indices[pos_keys[idx].pos];
 }
 
 template <bool ascending, typename Offset>
-CUDF_KERNEL __launch_bounds__(comparison_chunk_size, 1) void bitonic_sort_finish_chunks(
-  size_type const* input,
-  size_type* sorted_chunks,
-  size_type const* chunk_begins,
-  size_type const* chunk_sizes,
-  size_type const* chunk_prefix_bytes,
-  Offset const* offsets,
-  char const* chars)
+__device__ inline bool compare_suffix_tail(size_type lhs_row,
+                                           size_type rhs_row,
+                                           size_type known_prefix,
+                                           Offset const* offsets,
+                                           char const* chars)
 {
-  // Cache string metadata as in the source network so comparisons do not reload column offsets.
-  __shared__ comparison_value values[comparison_chunk_size];
-  auto const chunk              = static_cast<size_type>(blockIdx.x);
-  auto const lane               = static_cast<size_type>(threadIdx.x);
-  auto const begin              = chunk_begins[chunk];
-  auto const length             = chunk_sizes[chunk];
-  auto const known_prefix_bytes = chunk_prefix_bytes[chunk];
-  values[lane]                  = load_comparison_value(
-    lane < length ? input[begin + lane] : invalid_index, known_prefix_bytes, offsets, chars);
-  __syncthreads();
+  auto const lhs_begin = offsets[lhs_row];
+  auto const rhs_begin = offsets[rhs_row];
+  auto const lhs_bytes = static_cast<size_type>(offsets[lhs_row + 1] - lhs_begin) - known_prefix;
+  auto const rhs_bytes = static_cast<size_type>(offsets[rhs_row + 1] - rhs_begin) - known_prefix;
+  if (lhs_bytes <= radix_prefix_bytes || rhs_bytes <= radix_prefix_bytes) {
+    return ascending ? lhs_bytes < rhs_bytes : rhs_bytes < lhs_bytes;
+  }
 
-  auto sort_size = comparison_chunk_size;
-  if (length < comparison_chunk_size) {
-    sort_size = length - 1;
-    sort_size |= sort_size >> 1;
-    sort_size |= sort_size >> 2;
-    sort_size |= sort_size >> 4;
-    sort_size |= sort_size >> 8;
-    sort_size |= sort_size >> 16;
-    ++sort_size;
-  }
-  for (size_type sequence = 2; sequence <= sort_size; sequence <<= 1) {
-    for (size_type stride = sequence >> 1; stride > 0; stride >>= 1) {
-      auto const peer = lane ^ stride;
-      if (lane < sort_size && peer > lane) {
-        auto const ascending_network = (lane & sequence) == 0;
-        auto const should_swap       = ascending_network
-                                         ? stable_string_less<ascending>(values[peer], values[lane])
-                                         : stable_string_less<ascending>(values[lane], values[peer]);
-        if (should_swap) {
-          auto const temporary = values[lane];
-          values[lane]         = values[peer];
-          values[peer]         = temporary;
-        }
-      }
-      __syncthreads();
-    }
-  }
-  if (lane < length) { sorted_chunks[begin + lane] = values[lane].row; }
+  auto const skip   = known_prefix + radix_prefix_bytes;
+  auto const l_tail = lhs_bytes - radix_prefix_bytes;
+  auto const r_tail = rhs_bytes - radix_prefix_bytes;
+  auto const common = min(l_tail, r_tail);
+  auto const cmp    = string_view{chars + lhs_begin + skip, common}.compare(
+    string_view{chars + rhs_begin + skip, common});
+  if (cmp != 0) { return ascending ? cmp < 0 : cmp > 0; }
+  return ascending ? l_tail < r_tail : r_tail < l_tail;
 }
 
-template <bool ascending, typename Offset>
-CUDF_KERNEL __launch_bounds__(comparison_chunk_size,
-                              1) void merge_all_sibling_chunks(size_type* output,
-                                                               size_type const* sorted_chunks,
-                                                               size_type const* chunk_begins,
-                                                               size_type const* chunk_sizes,
-                                                               size_type const* chunk_run_offsets,
-                                                               size_type const* chunk_run_counts,
-                                                               size_type const* chunk_prefix_bytes,
-                                                               Offset const* offsets,
-                                                               char const* chars)
-{
-  // Reconstruct addresses from global offsets instead of caching pointers in shared memory; this
-  // keeps the source's smaller merge workspace and exposes the global origin of comparison bytes.
-  __shared__ size_type sibling_rows[comparison_chunk_size];
-  __shared__ size_type sibling_bytes[comparison_chunk_size];
-  auto const chunk              = static_cast<size_type>(blockIdx.x);
-  auto const lane               = static_cast<size_type>(threadIdx.x);
-  auto const begin              = chunk_begins[chunk];
-  auto const length             = chunk_sizes[chunk];
-  auto const run_offset         = chunk_run_offsets[chunk];
-  auto const chunk_count        = chunk_run_counts[chunk];
-  auto const known_prefix_bytes = chunk_prefix_bytes[chunk];
-  auto const local_chunk        = chunk - run_offset;
-  auto const active             = lane < length;
-  auto const value              = load_comparison_value(
-    active ? sorted_chunks[begin + lane] : invalid_index, known_prefix_bytes, offsets, chars);
-  auto rank = lane;
+template <bool ascending, bool uniform_prefix, typename Offset>
+struct cub_pos_key_less {
+  std::uint64_t const* sfx_keys;
+  size_type const* orig_indices;
+  size_type uniform_prefix_bytes;
+  size_type const* segment_prefix_bytes;
+  Offset const* offsets;
+  char const* chars;
 
-  for (size_type sibling = 0; sibling < chunk_count; ++sibling) {
-    if (sibling == local_chunk) { continue; }
-    __syncthreads();
-    auto const sibling_slot   = run_offset + sibling;
-    auto const sibling_begin  = chunk_begins[sibling_slot];
-    auto const sibling_length = chunk_sizes[sibling_slot];
-    auto const sibling_value  = load_comparison_value(
-      lane < sibling_length ? sorted_chunks[sibling_begin + lane] : invalid_index,
-      known_prefix_bytes,
-      offsets,
-      chars);
-    sibling_rows[lane]  = sibling_value.row;
-    sibling_bytes[lane] = sibling_value.bytes;
-    __syncthreads();
-    if (!active) { continue; }
+  __device__ bool operator()(cub_finish_pos_key lhs, cub_finish_pos_key rhs) const
+  {
+    if (lhs.seg_prefix != rhs.seg_prefix) { return lhs.seg_prefix < rhs.seg_prefix; }
+    // Odd tags denote already-sorted elements outside any finish segment; treating them as
+    // equivalent preserves their existing order under a stable sort without reading strings.
+    if ((lhs.seg_prefix & std::uint32_t{1}) != 0) { return false; }
+    if (lhs.pos == rhs.pos) { return false; }
 
-    // The original row index makes the comparison a strict total order. The resulting lower-bound
-    // rank is equivalent to the source's earlier-chunk upper/later-chunk lower bounds while also
-    // preserving stability if radix refinement has rearranged equal rows across chunk boundaries.
-    auto lower = size_type{0};
-    auto upper = sibling_length;
-    while (lower < upper) {
-      auto const middle = lower + (upper - lower) / 2;
-      // Only active lanes search, and the bound excludes padded sibling entries.
-      auto const sibling_row = sibling_rows[middle];
-      auto const candidate   = comparison_value{
-        sibling_row, sibling_bytes[middle], chars + offsets[sibling_row] + known_prefix_bytes};
-      if (stable_valid_string_less<ascending>(candidate, value)) {
-        lower = middle + 1;
-      } else {
-        upper = middle;
-      }
-    }
-    rank += lower;
+    auto const lhs_sfx = sfx_keys[lhs.pos];
+    auto const rhs_sfx = sfx_keys[rhs.pos];
+    if (lhs_sfx != rhs_sfx) { return ascending ? lhs_sfx < rhs_sfx : lhs_sfx > rhs_sfx; }
+
+    auto const known_prefix =
+      uniform_prefix ? uniform_prefix_bytes
+                     : segment_prefix_bytes[static_cast<size_type>((lhs.seg_prefix >> 1) - 1)];
+    return compare_suffix_tail<ascending, Offset>(
+      orig_indices[lhs.pos], orig_indices[rhs.pos], known_prefix, offsets, chars);
   }
-  if (active) { output[chunk_begins[run_offset] + rank] = value.row; }
-}
+};
+
+template <bool ascending, bool uniform_prefix, typename Offset>
+struct cub_zip_key_less {
+  size_type uniform_prefix_bytes;
+  size_type const* segment_prefix_bytes;
+  Offset const* offsets;
+  char const* chars;
+
+  __device__ bool operator()(cub_finish_zip_key lhs, cub_finish_zip_key rhs) const
+  {
+    auto const lhs_seg = cuda::std::get<1>(lhs);
+    auto const rhs_seg = cuda::std::get<1>(rhs);
+    if (lhs_seg != rhs_seg) { return lhs_seg < rhs_seg; }
+    if ((lhs_seg & std::uint32_t{1}) != 0) { return false; }
+    auto const lhs_row = cuda::std::get<2>(lhs);
+    auto const rhs_row = cuda::std::get<2>(rhs);
+    if (lhs_row == rhs_row) { return false; }
+
+    auto const lhs_sfx = cuda::std::get<0>(lhs);
+    auto const rhs_sfx = cuda::std::get<0>(rhs);
+    if (lhs_sfx != rhs_sfx) { return ascending ? lhs_sfx < rhs_sfx : lhs_sfx > rhs_sfx; }
+
+    auto const known_prefix =
+      uniform_prefix ? uniform_prefix_bytes
+                     : segment_prefix_bytes[static_cast<size_type>((lhs_seg >> 1) - 1)];
+    return compare_suffix_tail<ascending, Offset>(lhs_row, rhs_row, known_prefix, offsets, chars);
+  }
+};
 
 inline void segmented_key_sort(cub::DoubleBuffer<std::uint64_t>& keys,
                                cub::DoubleBuffer<size_type>& values,
@@ -847,11 +815,14 @@ inline void global_radix_sort(cub::DoubleBuffer<std::uint64_t>& keys,
 }
 
 /**
- * @brief Sort string row indices using iterative big-endian prefix refinement.
+ * @brief Sort string row indices using iterative big-endian prefix refinement and CUB merge sort.
  *
- * The work decomposition follows string_sort aa13a98: global prefix sorting, tied-run refinement,
- * 512-item bitonic chunks, and stable ranking against every sibling chunk. Length classification
- * protects libcudf lexical semantics when zero padding cannot establish a complete equal prefix.
+ * Global and segmented 8-byte prefix radix passes refine tied runs first; unresolved terminal
+ * segments are then finished in a single device-wide `cub::DeviceMergeSort::StableSortKeys` pass
+ * using per-element `uint32_t` segment-prefix tags (`(seg_idx << 1)` inside finish segments and
+ * `(prev_seg_idx << 1) + 1` on intervening resolved elements) together with cached 8-byte suffix
+ * prefixes. Length classification protects libcudf lexical semantics when zero padding cannot
+ * establish a complete equal prefix.
  */
 template <typename Comparator>
 void sorted_order(column_view const& input,
@@ -975,6 +946,7 @@ void sorted_order(column_view const& input,
                                                        keys_in.data(),
                                                        byte_counts,
                                                        valid_size,
+                                                       size,
                                                        pass * radix_prefix_bytes);
       }
     };
@@ -1158,93 +1130,165 @@ void sorted_order(column_view const& input,
   auto const finish = counts.value(stream);
   ++synchronization_points;
   auto total_chunks = size_type{0};
+  auto const nulls_first  = ascending == (null_precedence == null_order::BEFORE);
+  auto const valid_offset = nulls_first ? null_size : size_type{0};
+  auto const null_offset  = nulls_first ? size_type{0} : valid_size;
+
   if (finish.segments > 0) {
-    if (finish.segments > 1) {
-      // Atomic append order need not follow row order. Ordering disjoint runs restores the source's
-      // descriptor layout and keeps neighboring chunk CTAs near neighboring string data.
-      thrust::sort_by_key(exec,
-                          final_begins.begin(),
-                          final_begins.begin() + finish.segments,
-                          final_prefix_bytes.begin());
-      thrust::sort(exec, final_ends.begin(), final_ends.begin() + finish.segments);
-    }
-    // Refinement endpoints are dead here and have enough capacity for one count/offset per finish
-    // run, so the scan needs no additional row-sized storage.
-    auto* chunk_counts      = run_begins;
-    auto* chunk_offsets     = run_ends;
-    auto const chunk_config = cudf::detail::grid_1d{finish.segments, 256};
-    compute_finish_chunk_counts<<<chunk_config.num_blocks,
-                                  chunk_config.num_threads_per_block,
-                                  0,
-                                  stream.get()>>>(
-      final_begins.data(), final_ends.data(), finish.segments, chunk_counts);
+    // Reuse the dead alternate index buffer for the per-element uint32_t segment prefix array.
+    static_assert(sizeof(std::uint32_t) == sizeof(size_type));
+    auto* segment_prefixes = reinterpret_cast<std::uint32_t*>(other_indices);
+    CUDF_CUDA_TRY(
+      cudaMemsetAsync(segment_prefixes, 0, valid_size * sizeof(std::uint32_t), stream.get()));
+    auto const seg_config = cudf::detail::grid_1d{finish.segments, 256};
+    mark_finish_segment_boundaries<<<seg_config.num_blocks,
+                                     seg_config.num_threads_per_block,
+                                     0,
+                                     stream.get()>>>(
+      final_begins.data(), final_ends.data(), finish.segments, valid_size, segment_prefixes);
+
     std::size_t scan_bytes = 0;
-    CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
-      nullptr, scan_bytes, chunk_counts, chunk_offsets, finish.segments, stream.get()));
+    CUDF_CUDA_TRY(cub::DeviceScan::InclusiveSum(
+      nullptr, scan_bytes, segment_prefixes, valid_size, stream.get()));
     if (scan_bytes > cub_temp_storage.size()) {
       cub_temp_storage = rmm::device_buffer(scan_bytes, stream, temp_mr);
       ++allocation_count;
     }
-    CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(cub_temp_storage.data(),
-                                                scan_bytes,
-                                                chunk_counts,
-                                                chunk_offsets,
-                                                finish.segments,
-                                                stream.get()));
-    auto device_total_chunks =
-      cudf::detail::device_scalar<size_type>(size_type{0}, stream, temp_mr);
-    compute_total_finish_chunks<<<1, 1, 0, stream.get()>>>(
-      chunk_offsets, chunk_counts, finish.segments, device_total_chunks.data());
-    total_chunks = device_total_chunks.value(stream);
-    ++synchronization_points;
+    CUDF_CUDA_TRY(cub::DeviceScan::InclusiveSum(
+      cub_temp_storage.data(), scan_bytes, segment_prefixes, valid_size, stream.get()));
 
-    auto chunk_begins       = rmm::device_uvector<size_type>(total_chunks, stream, temp_mr);
-    auto chunk_sizes        = rmm::device_uvector<size_type>(total_chunks, stream, temp_mr);
-    auto chunk_run_offsets  = rmm::device_uvector<size_type>(total_chunks, stream, temp_mr);
-    auto chunk_run_counts   = rmm::device_uvector<size_type>(total_chunks, stream, temp_mr);
-    auto chunk_prefix_bytes = rmm::device_uvector<size_type>(total_chunks, stream, temp_mr);
-    allocation_count += 6;
-    expand_finish_chunks<<<chunk_config.num_blocks,
-                           chunk_config.num_threads_per_block,
-                           0,
-                           stream.get()>>>(final_begins.data(),
-                                           final_ends.data(),
-                                           final_prefix_bytes.data(),
-                                           chunk_offsets,
-                                           finish.segments,
-                                           chunk_begins.data(),
-                                           chunk_sizes.data(),
-                                           chunk_run_offsets.data(),
-                                           chunk_run_counts.data(),
-                                           chunk_prefix_bytes.data());
-    // Nulls are already partitioned out; host-known offset width avoids repeated device dispatch
-    // when sibling ranking reloads string metadata.
-    auto const launch_finish = [&]<bool sort_ascending, typename Offset>() {
+    auto const uniform_prefix = finish.non_default_prefix == 0;
+    size_type const* ordered_prefix_bytes = nullptr;
+    if (!uniform_prefix) {
+      if (finish.segments > 1) {
+        std::size_t sort_bytes = 0;
+        CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
+                                                      sort_bytes,
+                                                      final_begins.data(),
+                                                      run_begins,
+                                                      final_prefix_bytes.data(),
+                                                      final_ends.data(),
+                                                      finish.segments,
+                                                      0,
+                                                      static_cast<int>(sizeof(size_type) * 8),
+                                                      stream.get()));
+        if (sort_bytes > cub_temp_storage.size()) {
+          cub_temp_storage = rmm::device_buffer(sort_bytes, stream, temp_mr);
+          ++allocation_count;
+        }
+        CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(cub_temp_storage.data(),
+                                                      sort_bytes,
+                                                      final_begins.data(),
+                                                      run_begins,
+                                                      final_prefix_bytes.data(),
+                                                      final_ends.data(),
+                                                      finish.segments,
+                                                      0,
+                                                      static_cast<int>(sizeof(size_type) * 8),
+                                                      stream.get()));
+        ordered_prefix_bytes = final_ends.data();
+      } else {
+        ordered_prefix_bytes = final_prefix_bytes.data();
+      }
+    }
+
+    // Reuse keys_in for 8B suffix keys. When average segment span fits in L1 cache (<= 2K rows),
+    // sorting 8B (seg_prefix, pos) keys in keys_out halves global merge bandwidth while hitting L1
+    // on sfx_keys[pos]. For larger multi-tile segments, carrying sfx_keys inline in a 16B zipped
+    // key keeps suffix prefixes in shared memory during cross-tile MergePath binary searches.
+    auto* sfx_keys = keys_in.data();
+    auto* out_rows = output.begin<size_type>() + valid_offset;
+    auto const use_pos_keys =
+      static_cast<std::int64_t>(valid_size) <=
+      static_cast<std::int64_t>(finish.segments) * cub_pos_key_avg_span_limit;
+
+    auto const release_dead_metadata = [&](bool free_keys_out) {
+      run_endpoints      = rmm::device_uvector<size_type>(0, stream, temp_mr);
+      final_begins       = rmm::device_uvector<size_type>(0, stream, temp_mr);
+      final_prefix_bytes = rmm::device_uvector<size_type>(0, stream, temp_mr);
+      if (uniform_prefix) { final_ends = rmm::device_uvector<size_type>(0, stream, temp_mr); }
+      if (free_keys_out) { keys_out = rmm::device_uvector<std::uint64_t>(0, stream, temp_mr); }
+    };
+
+    auto const launch_finish = [&]<bool sort_ascending, bool is_uniform, typename Offset>() {
       auto const* typed_offsets = offsets.head<Offset>() + input.offset();
-      bitonic_sort_finish_chunks<sort_ascending>
-        <<<total_chunks, comparison_chunk_size, 0, stream.get()>>>(current_indices,
-                                                                   other_indices,
-                                                                   chunk_begins.data(),
-                                                                   chunk_sizes.data(),
-                                                                   chunk_prefix_bytes.data(),
-                                                                   typed_offsets,
-                                                                   chars);
-      merge_all_sibling_chunks<sort_ascending>
-        <<<total_chunks, comparison_chunk_size, 0, stream.get()>>>(current_indices,
-                                                                   other_indices,
-                                                                   chunk_begins.data(),
-                                                                   chunk_sizes.data(),
-                                                                   chunk_run_offsets.data(),
-                                                                   chunk_run_counts.data(),
-                                                                   chunk_prefix_bytes.data(),
-                                                                   typed_offsets,
-                                                                   chars);
+      if (use_pos_keys) {
+        auto* pos_keys = reinterpret_cast<cub_finish_pos_key*>(keys_out.data());
+        build_cub_finish_keys<true, is_uniform, Offset>
+          <<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
+            segment_prefixes,
+            current_indices,
+            valid_size,
+            size,
+            radix_prefix_bytes,
+            ordered_prefix_bytes,
+            typed_offsets,
+            chars,
+            sfx_keys,
+            pos_keys);
+        auto const comp = cub_pos_key_less<sort_ascending, is_uniform, Offset>{
+          sfx_keys, current_indices, radix_prefix_bytes, ordered_prefix_bytes, typed_offsets, chars};
+        auto const merge_env = cuda::std::execution::env{
+          cuda::std::execution::prop{cuda::get_stream_t{}, stream},
+          cuda::execution::tune(cub_pos_key_policy_selector{})};
+        std::size_t merge_bytes = 0;
+        CUDF_CUDA_TRY(cub::DeviceMergeSort::StableSortKeys(
+          nullptr, merge_bytes, pos_keys, valid_size, comp, merge_env));
+        if (merge_bytes > cub_temp_storage.size()) {
+          release_dead_metadata(false);
+          cub_temp_storage = rmm::device_buffer(merge_bytes, stream, temp_mr);
+          ++allocation_count;
+        }
+        CUDF_CUDA_TRY(cub::DeviceMergeSort::StableSortKeys(
+          cub_temp_storage.data(), merge_bytes, pos_keys, valid_size, comp, merge_env));
+        gather_cub_finish_rows
+          <<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
+            pos_keys, current_indices, valid_size, out_rows);
+      } else {
+        build_cub_finish_keys<false, is_uniform, Offset>
+          <<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
+            segment_prefixes,
+            current_indices,
+            valid_size,
+            size,
+            radix_prefix_bytes,
+            ordered_prefix_bytes,
+            typed_offsets,
+            chars,
+            sfx_keys,
+            nullptr);
+        auto const zipped_keys =
+          thrust::make_zip_iterator(sfx_keys, segment_prefixes, current_indices);
+        auto const comp = cub_zip_key_less<sort_ascending, is_uniform, Offset>{
+          radix_prefix_bytes, ordered_prefix_bytes, typed_offsets, chars};
+        auto const merge_env =
+          cuda::std::execution::env{cuda::std::execution::prop{cuda::get_stream_t{}, stream}};
+        std::size_t merge_bytes = 0;
+        CUDF_CUDA_TRY(cub::DeviceMergeSort::StableSortKeys(
+          nullptr, merge_bytes, zipped_keys, valid_size, comp, merge_env));
+        if (merge_bytes > cub_temp_storage.size()) {
+          release_dead_metadata(true);
+          cub_temp_storage = rmm::device_buffer(merge_bytes, stream, temp_mr);
+          ++allocation_count;
+        }
+        CUDF_CUDA_TRY(cub::DeviceMergeSort::StableSortKeys(
+          cub_temp_storage.data(), merge_bytes, zipped_keys, valid_size, comp, merge_env));
+        CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+          out_rows, current_indices, sizeof(size_type) * valid_size, stream));
+      }
+    };
+    auto const launch_uniform = [&]<bool sort_ascending, typename Offset>() {
+      if (uniform_prefix) {
+        launch_finish.template operator()<sort_ascending, true, Offset>();
+      } else {
+        launch_finish.template operator()<sort_ascending, false, Offset>();
+      }
     };
     auto const launch_typed_finish = [&]<typename Offset>() {
       if (ascending) {
-        launch_finish.template operator()<true, Offset>();
+        launch_uniform.template operator()<true, Offset>();
       } else {
-        launch_finish.template operator()<false, Offset>();
+        launch_uniform.template operator()<false, Offset>();
       }
     };
     if (offsets.type().id() == type_id::INT64) {
@@ -1253,6 +1297,11 @@ void sorted_order(column_view const& input,
       launch_typed_finish.template operator()<size_type>();
     }
     CUDF_CUDA_TRY(cudaGetLastError());
+  } else {
+    CUDF_CUDA_TRY(cudf::detail::memcpy_async(output.begin<size_type>() + valid_offset,
+                                             current_indices,
+                                             sizeof(size_type) * valid_size,
+                                             stream));
   }
 
   if (tuning.trace) {
@@ -1267,20 +1316,11 @@ void sorted_order(column_view const& input,
                  trace_readbacks);
   }
 
-  {
-    auto const nulls_first  = ascending == (null_precedence == null_order::BEFORE);
-    auto const valid_offset = nulls_first ? null_size : size_type{0};
-    auto const null_offset  = nulls_first ? size_type{0} : valid_size;
-    CUDF_CUDA_TRY(cudf::detail::memcpy_async(output.begin<size_type>() + valid_offset,
-                                             current_indices,
-                                             sizeof(size_type) * valid_size,
+  if (null_size > 0) {
+    CUDF_CUDA_TRY(cudf::detail::memcpy_async(output.begin<size_type>() + null_offset,
+                                             null_indices.data(),
+                                             sizeof(size_type) * null_size,
                                              stream));
-    if (null_size > 0) {
-      CUDF_CUDA_TRY(cudf::detail::memcpy_async(output.begin<size_type>() + null_offset,
-                                               null_indices.data(),
-                                               sizeof(size_type) * null_size,
-                                               stream));
-    }
   }
 }
 
