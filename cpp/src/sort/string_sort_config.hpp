@@ -14,12 +14,13 @@ namespace cudf::detail {
 /**
  * @brief Experimental single-column string sorting implementations.
  */
-enum class string_sort_algorithm { PREFIX, SEGMENTED, SEGMENTED_RLE };
+enum class string_sort_algorithm { PREFIX, SEGMENTED, SEGMENTED_RLE, SEGMENTED_COMPACT_RLE };
 
 struct segmented_string_sort_config {
   int lexic_precision{1};
   int radix_run_min{512};
   bool eliminate_exact_duplicates{false};
+  bool rle_compact_finish{false};
   bool trace{false};
 };
 
@@ -49,6 +50,7 @@ struct segmented_string_sort_config {
   config.lexic_precision            = parse_integer_setting(lexic_precision, 1, 255, 1);
   config.radix_run_min              = parse_integer_setting(radix_run_min, 2, 1 << 20, 512);
   config.eliminate_exact_duplicates = algorithm == string_sort_algorithm::SEGMENTED_RLE;
+  config.rle_compact_finish         = algorithm == string_sort_algorithm::SEGMENTED_COMPACT_RLE;
   config.trace                      = parse_integer_setting(trace, 0, 1, 0) != 0;
   return config;
 }
@@ -64,6 +66,7 @@ struct segmented_string_sort_config {
   auto const setting = std::string_view{value};
   if (setting == "1") { return string_sort_algorithm::SEGMENTED; }
   if (setting == "2") { return string_sort_algorithm::SEGMENTED_RLE; }
+  if (setting == "3") { return string_sort_algorithm::SEGMENTED_COMPACT_RLE; }
   return string_sort_algorithm::PREFIX;
 }
 

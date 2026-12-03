@@ -321,6 +321,7 @@ struct column_sorted_order_fn {
       switch (configured_string_sort_algorithm()) {
         case string_sort_algorithm::SEGMENTED:
         case string_sort_algorithm::SEGMENTED_RLE:
+        case string_sort_algorithm::SEGMENTED_COMPACT_RLE:
           segmented_sorted_order(input, indices, ascending, null_precedence, stream);
           break;
         case string_sort_algorithm::PREFIX:
