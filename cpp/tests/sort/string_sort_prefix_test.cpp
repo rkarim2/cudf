@@ -429,6 +429,10 @@ TEST_F(StringSort, SegmentedTuningSelectorParsing)
   EXPECT_FALSE(compact_rle.eliminate_exact_duplicates);
   EXPECT_TRUE(compact_rle.rle_compact_finish);
   EXPECT_FALSE(compact_rle.trace);
+
+  auto const average_length =
+    parse_segmented_string_sort_config(string_sort_algorithm::SEGMENTED, "avg", nullptr, nullptr);
+  EXPECT_EQ(average_length.lexic_precision, 0);
 }
 
 TEST_F(StringSort, IterativeSegmentedRefinementAndArbitraryBytes)

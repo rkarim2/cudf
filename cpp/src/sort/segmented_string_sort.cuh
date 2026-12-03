@@ -13,6 +13,7 @@
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/error.hpp>
@@ -1432,6 +1433,26 @@ inline void global_radix_sort(cub::DoubleBuffer<std::uint64_t>& keys,
 }
 
 /**
+ * @brief Radix passes needed to cover the average valid string, clamped to the configured range.
+ *
+ * Null rows hold no bytes, so the sliced byte total divided by the valid row count is the average
+ * length of the strings being sorted.
+ */
+[[nodiscard]] inline size_type average_length_precision(column_view const& offsets,
+                                                        size_type offset,
+                                                        size_type size,
+                                                        size_type valid_size,
+                                                        cuda::stream_ref stream)
+{
+  if (valid_size == 0) { return 1; }
+  auto const bytes = cudf::strings::detail::get_offset_value(offsets, offset + size, stream) -
+                     cudf::strings::detail::get_offset_value(offsets, offset, stream);
+  auto const word_bytes = static_cast<int64_t>(valid_size) * radix_prefix_bytes;
+  return static_cast<size_type>(
+    std::clamp<int64_t>((bytes + word_bytes - 1) / word_bytes, int64_t{1}, int64_t{255}));
+}
+
+/**
  * @brief Sort string row indices using iterative big-endian prefix refinement.
  *
  * Global/segmented 8-byte prefix sorting and tied-run refinement narrow active prefixes, followed
@@ -1468,7 +1489,10 @@ void sorted_order(column_view const& input,
       exec, rows, rows + size, null_indices.begin(), null_row_predicate{comparator.d_column});
   }
 
-  auto const maximum_radix_passes = static_cast<size_type>(tuning.lexic_precision);
+  auto const maximum_radix_passes =
+    tuning.lexic_precision > 0
+      ? static_cast<size_type>(tuning.lexic_precision)
+      : average_length_precision(offsets, input.offset(), size, valid_size, stream);
   auto synchronization_points     = size_type{0};
   auto trace_readbacks            = size_type{0};
   auto const radix_run_min        = static_cast<size_type>(tuning.radix_run_min);

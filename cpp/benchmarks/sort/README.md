@@ -9,7 +9,7 @@ API. Multi-column sorting is outside this experiment.
 | Environment variable | Supported values | Default |
 |---|---|---|
 | `LIBCUDF_STRING_SORT_ALGORITHM` | `0`: prefix merge; `1`: segmented; `2`: segmented with terminal exact-duplicate elimination; `3`: segmented with RLE finish compaction | `0` |
-| `LIBCUDF_SEGMENTED_STRING_SORT_LEXIC_PRECISION` | Maximum number of eight-byte radix passes, `1..255` | `1` |
+| `LIBCUDF_SEGMENTED_STRING_SORT_LEXIC_PRECISION` | Maximum number of eight-byte radix passes, `1..255`, or `avg` for the average valid string length rounded up to whole eight-byte words | `1` |
 | `LIBCUDF_SEGMENTED_STRING_SORT_RADIX_RUN_MIN` | Minimum tied-run length eligible for another radix pass, `2..1048576` | `512` |
 | `LIBCUDF_SEGMENTED_STRING_SORT_TRACE` | `0`: off; `1`: configuration and per-pass/finish statistics on stderr | `0` |
 
