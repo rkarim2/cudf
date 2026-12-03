@@ -388,7 +388,8 @@ TEST_F(StringSort, AlgorithmSelectorParsing)
   EXPECT_EQ(parse_string_sort_algorithm("0"), string_sort_algorithm::PREFIX);
   EXPECT_EQ(parse_string_sort_algorithm("1"), string_sort_algorithm::SEGMENTED);
   EXPECT_EQ(parse_string_sort_algorithm("2"), string_sort_algorithm::SEGMENTED_RLE);
-  EXPECT_EQ(parse_string_sort_algorithm("3"), string_sort_algorithm::PREFIX);
+  EXPECT_EQ(parse_string_sort_algorithm("3"), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
+  EXPECT_EQ(parse_string_sort_algorithm("4"), string_sort_algorithm::PREFIX);
   EXPECT_EQ(parse_string_sort_algorithm("-1"), string_sort_algorithm::PREFIX);
   EXPECT_EQ(parse_string_sort_algorithm("invalid"), string_sort_algorithm::PREFIX);
 }
@@ -403,12 +404,14 @@ TEST_F(StringSort, SegmentedTuningSelectorParsing)
   EXPECT_EQ(defaults.lexic_precision, 1);
   EXPECT_EQ(defaults.radix_run_min, 512);
   EXPECT_FALSE(defaults.eliminate_exact_duplicates);
+  EXPECT_FALSE(defaults.rle_compact_finish);
 
   auto const tuned =
     parse_segmented_string_sort_config(string_sort_algorithm::SEGMENTED, "8", "128", "1");
   EXPECT_EQ(tuned.lexic_precision, 8);
   EXPECT_EQ(tuned.radix_run_min, 128);
   EXPECT_FALSE(tuned.eliminate_exact_duplicates);
+  EXPECT_FALSE(tuned.rle_compact_finish);
   EXPECT_TRUE(tuned.trace);
 
   auto const compatibility =
@@ -416,7 +419,16 @@ TEST_F(StringSort, SegmentedTuningSelectorParsing)
   EXPECT_EQ(compatibility.lexic_precision, 1);
   EXPECT_EQ(compatibility.radix_run_min, 512);
   EXPECT_TRUE(compatibility.eliminate_exact_duplicates);
+  EXPECT_FALSE(compatibility.rle_compact_finish);
   EXPECT_FALSE(compatibility.trace);
+
+  auto const compact_rle = parse_segmented_string_sort_config(
+    string_sort_algorithm::SEGMENTED_COMPACT_RLE, "2", "64", "0");
+  EXPECT_EQ(compact_rle.lexic_precision, 2);
+  EXPECT_EQ(compact_rle.radix_run_min, 64);
+  EXPECT_FALSE(compact_rle.eliminate_exact_duplicates);
+  EXPECT_TRUE(compact_rle.rle_compact_finish);
+  EXPECT_FALSE(compact_rle.trace);
 }
 
 TEST_F(StringSort, IterativeSegmentedRefinementAndArbitraryBytes)
