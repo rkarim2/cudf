@@ -17,6 +17,7 @@ namespace cudf::detail {
 enum class string_sort_algorithm { PREFIX, SEGMENTED, SEGMENTED_RLE, SEGMENTED_COMPACT_RLE };
 
 struct segmented_string_sort_config {
+  // Zero selects the average valid string length rounded up to whole radix words for each sort.
   int lexic_precision{1};
   int radix_run_min{512};
   bool eliminate_exact_duplicates{false};
@@ -46,8 +47,11 @@ struct segmented_string_sort_config {
   char const* radix_run_min,
   char const* trace)
 {
-  auto config                       = segmented_string_sort_config{};
-  config.lexic_precision            = parse_integer_setting(lexic_precision, 1, 255, 1);
+  auto config = segmented_string_sort_config{};
+  config.lexic_precision =
+    lexic_precision != nullptr && std::string_view{lexic_precision} == "avg"
+      ? 0
+      : parse_integer_setting(lexic_precision, 1, 255, 1);
   config.radix_run_min              = parse_integer_setting(radix_run_min, 2, 1 << 20, 512);
   config.eliminate_exact_duplicates = algorithm == string_sort_algorithm::SEGMENTED_RLE;
   config.rle_compact_finish         = algorithm == string_sort_algorithm::SEGMENTED_COMPACT_RLE;
