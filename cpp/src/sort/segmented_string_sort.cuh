@@ -13,6 +13,7 @@
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
+#include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
@@ -356,14 +357,14 @@ __device__ inline bool strings_equal_after(column_device_view strings,
   return true;
 }
 
-template <typename Offset>
+template <typename Offset, size_type rows_per_block>
 CUDF_KERNEL __launch_bounds__(shuffle_block_size) void make_first_keys(Offset const* offsets,
                                                                        char const* chars,
                                                                        size_type size,
                                                                        std::uint64_t* keys,
                                                                        std::uint8_t* byte_counts)
 {
-  __shared__ __align__(16) Offset shared_offsets[strings_per_shuffle_cta + 1];
+  __shared__ __align__(16) Offset shared_offsets[rows_per_block + 1];
   __shared__ __align__(16) char shared_chars[shuffle_copy_bytes * shuffle_pipeline_stages];
   __shared__
     cuda::pipeline_shared_state<cuda::thread_scope::thread_scope_block, shuffle_pipeline_stages>
@@ -371,8 +372,8 @@ CUDF_KERNEL __launch_bounds__(shuffle_block_size) void make_first_keys(Offset co
 
   auto const block       = cooperative_groups::this_thread_block();
   auto pipeline          = cuda::make_pipeline(block, &pipeline_state);
-  auto const block_begin = static_cast<size_type>(blockIdx.x) * strings_per_shuffle_cta;
-  auto const block_size  = min(strings_per_shuffle_cta, size - block_begin);
+  auto const block_begin = static_cast<size_type>(blockIdx.x) * rows_per_block;
+  auto const block_size  = min(rows_per_block, size - block_begin);
   for (auto index = static_cast<size_type>(threadIdx.x); index <= block_size;
        index += static_cast<size_type>(blockDim.x)) {
     shared_offsets[index] = offsets[block_begin + index];
@@ -1554,6 +1555,7 @@ void sorted_order(column_view const& input,
   auto const config            = cudf::detail::grid_1d{valid_size, 256};
   auto const first_pass_config = cudf::detail::grid_1d{
     valid_size, shuffle_block_size, strings_per_shuffle_cta / shuffle_block_size};
+  auto const num_sms           = cudf::detail::num_multiprocessors();
   auto cub_temp_storage = rmm::device_buffer{};
   size_type num_segments{1};
   // This counts algorithm-visible workspace allocations rather than upstream pool growth. It makes
@@ -1566,11 +1568,20 @@ void sorted_order(column_view const& input,
     auto const launch_keys = [&]<typename Offset>() {
       auto const* typed_offsets = offsets.head<Offset>() + input.offset();
       if (pass == 0 && null_size == 0) {
-        make_first_keys<Offset>
-          <<<first_pass_config.num_blocks,
-             first_pass_config.num_threads_per_block,
-             0,
-             stream.get()>>>(typed_offsets, chars, valid_size, keys_in.data(), byte_counts);
+        auto const launch_first = [&]<size_type rows_per_block>() {
+          make_first_keys<Offset, rows_per_block>
+            <<<cudf::util::div_rounding_up_safe(valid_size, rows_per_block),
+               shuffle_block_size,
+               0,
+               stream.get()>>>(typed_offsets, chars, valid_size, keys_in.data(), byte_counts);
+        };
+        // Long CTAs amortize the staging pipeline, but when they cannot reach every SM, one row
+        // per thread keeps the device busy instead.
+        if (valid_size < strings_per_shuffle_cta * num_sms) {
+          launch_first.template operator()<shuffle_block_size>();
+        } else {
+          launch_first.template operator()<strings_per_shuffle_cta>();
+        }
       } else {
         make_subsequent_keys<Offset><<<first_pass_config.num_blocks,
                                        first_pass_config.num_threads_per_block,
