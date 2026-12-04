@@ -387,12 +387,35 @@ __device__ inline bool strings_equal_after(column_device_view strings,
   return true;
 }
 
+/// Bits set in every and in any extracted key; bits outside their difference never reorder keys.
+struct key_bit_range {
+  unsigned long long all_set{~0ULL};
+  unsigned long long any_set{};
+};
+
+/// Folds a thread's key bits into the pass-wide range; every thread of the CTA must call this.
+__device__ inline void accumulate_key_bits(std::uint64_t all_set,
+                                           std::uint64_t any_set,
+                                           key_bit_range* range)
+{
+  using block_reduce = cub::BlockReduce<std::uint64_t, shuffle_block_size>;
+  __shared__ typename block_reduce::TempStorage storage;
+  all_set = block_reduce(storage).Reduce(all_set, cuda::std::bit_and<>{});
+  __syncthreads();
+  any_set = block_reduce(storage).Reduce(any_set, cuda::std::bit_or<>{});
+  if (threadIdx.x == 0) {
+    atomicAnd(&range->all_set, static_cast<unsigned long long>(all_set));
+    atomicOr(&range->any_set, static_cast<unsigned long long>(any_set));
+  }
+}
+
 template <typename Offset, size_type rows_per_block>
 CUDF_KERNEL __launch_bounds__(shuffle_block_size) void make_first_keys(Offset const* offsets,
                                                                        char const* chars,
                                                                        size_type size,
                                                                        std::uint64_t* keys,
-                                                                       std::uint8_t* byte_counts)
+                                                                       std::uint8_t* byte_counts,
+                                                                       key_bit_range* bit_range)
 {
   __shared__ __align__(16) Offset shared_offsets[rows_per_block + 1];
   __shared__ __align__(16) char shared_chars[shuffle_copy_bytes * shuffle_pipeline_stages];
@@ -448,10 +471,13 @@ CUDF_KERNEL __launch_bounds__(shuffle_block_size) void make_first_keys(Offset co
   auto local_row  = static_cast<size_type>(threadIdx.x);
   auto byte       = size_type{0};
   auto key        = std::uint64_t{0};
+  auto all_set    = ~std::uint64_t{0};
+  auto any_set    = std::uint64_t{0};
   auto skip_empty = [&] {
     while (local_row < block_size && shared_offsets[local_row] == shared_offsets[local_row + 1]) {
       keys[block_begin + local_row]        = 0;
       byte_counts[block_begin + local_row] = 0;
+      all_set                              = 0;
       local_row += static_cast<size_type>(blockDim.x);
     }
   };
@@ -490,7 +516,10 @@ CUDF_KERNEL __launch_bounds__(shuffle_block_size) void make_first_keys(Offset co
         ++byte;
       }
       if (byte != key_size) { break; }
-      keys[block_begin + local_row] = key << (8 * (8 - key_size));
+      key                           = key << (8 * (8 - key_size));
+      keys[block_begin + local_row] = key;
+      all_set &= key;
+      any_set |= key;
       byte_counts[block_begin + local_row] =
         static_cast<std::uint8_t>(min(row_size, radix_prefix_bytes + 1));
       local_row += static_cast<size_type>(blockDim.x);
@@ -500,6 +529,7 @@ CUDF_KERNEL __launch_bounds__(shuffle_block_size) void make_first_keys(Offset co
     }
     pipeline.consumer_release();
   }
+  accumulate_key_bits(all_set, any_set, bit_range);
 }
 
 template <typename Offset>
@@ -550,7 +580,8 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
                                       size_type valid_size,
                                       size_type col_size,
                                       size_type byte_offset,
-                                      size_type rows_per_block)
+                                      size_type rows_per_block,
+                                      key_bit_range* bit_range)
 {
   auto const block_begin = static_cast<size_type>(blockIdx.x) * rows_per_block;
   auto const block_rows  = min(rows_per_block, valid_size - block_begin);
@@ -602,6 +633,8 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
   __syncthreads();
 
   auto const chars_limit = offsets[strings_offset + col_size];
+  auto all_set           = ~std::uint64_t{0};
+  auto any_set           = std::uint64_t{0};
   for (auto local_row = lane; local_row < block_rows; local_row += threads) {
     auto const position = block_begin + local_row;
     if (num_runs > 0 && find_run_slot(position,
@@ -616,8 +649,12 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
     auto const remaining = static_cast<size_type>(
       row_end - row_begin > byte_offset ? row_end - row_begin - byte_offset : Offset{0});
     byte_counts[row] = static_cast<std::uint8_t>(min(radix_prefix_bytes + 1, remaining));
-    keys[position]   = load_prefix_word(chars, row_begin + byte_offset, remaining, chars_limit);
+    auto const key   = load_prefix_word(chars, row_begin + byte_offset, remaining, chars_limit);
+    keys[position]   = key;
+    all_set &= key;
+    any_set |= key;
   }
+  accumulate_key_bits(all_set, any_set, bit_range);
 }
 
 struct valid_row_predicate {
@@ -1444,6 +1481,8 @@ void segmented_key_sort(cub::DoubleBuffer<std::uint64_t>& keys,
 inline void global_radix_sort(cub::DoubleBuffer<std::uint64_t>& keys,
                               cub::DoubleBuffer<size_type>& values,
                               size_type size,
+                              int begin_bit,
+                              int end_bit,
                               bool ascending,
                               rmm::device_buffer& temp_storage,
                               cuda::stream_ref stream)
@@ -1452,10 +1491,10 @@ inline void global_radix_sort(cub::DoubleBuffer<std::uint64_t>& keys,
   auto invoke                    = [&](void* storage) {
     if (ascending) {
       return cub::DeviceRadixSort::SortPairs(
-        storage, temp_storage_bytes, keys, values, size, 0, 64, stream.get());
+        storage, temp_storage_bytes, keys, values, size, begin_bit, end_bit, stream.get());
     }
     return cub::DeviceRadixSort::SortPairsDescending(
-      storage, temp_storage_bytes, keys, values, size, 0, 64, stream.get());
+      storage, temp_storage_bytes, keys, values, size, begin_bit, end_bit, stream.get());
   };
   CUDF_CUDA_TRY(invoke(nullptr));
   if (temp_storage_bytes > temp_storage.size()) {
@@ -1574,6 +1613,7 @@ void sorted_order(column_view const& input,
   auto counts = cudf::detail::device_scalar<finish_counts>(finish_counts{}, stream, temp_mr);
   auto refinement =
     cudf::detail::device_scalar<refinement_counts>(refinement_counts{}, stream, temp_mr);
+  auto bit_range = cudf::detail::device_scalar<key_bit_range>(key_bit_range{}, stream, temp_mr);
 
   thrust::fill_n(exec, begins_a.begin(), 1, size_type{0});
   thrust::fill_n(exec, ends_a.begin(), 1, valid_size);
@@ -1597,7 +1637,7 @@ void sorted_order(column_view const& input,
   // This counts algorithm-visible workspace allocations rather than upstream pool growth. It makes
   // stage-to-stage buffer lifetime changes observable without replacing the caller's memory
   // resource.
-  auto allocation_count = size_type{14 + (null_indices.size() > 0 ? 1 : 0)};
+  auto allocation_count = size_type{15 + (null_indices.size() > 0 ? 1 : 0)};
   auto active_rows      = valid_size;
 
   for (size_type pass = 0; pass < maximum_radix_passes && num_segments > 0; ++pass) {
@@ -1609,7 +1649,8 @@ void sorted_order(column_view const& input,
             <<<cudf::util::div_rounding_up_safe(valid_size, rows_per_block),
                shuffle_block_size,
                0,
-               stream.get()>>>(typed_offsets, chars, valid_size, keys_in.data(), byte_counts);
+               stream.get()>>>(
+              typed_offsets, chars, valid_size, keys_in.data(), byte_counts, bit_range.data());
         };
         if (key_rows_per_block == shuffle_block_size) {
           launch_first.template operator()<shuffle_block_size>();
@@ -1622,34 +1663,51 @@ void sorted_order(column_view const& input,
              shuffle_block_size,
              0,
              stream.get()>>>(offsets.head<Offset>(),
-                                                       chars,
-                                                       input.offset(),
-                                                       current_indices,
-                                                       current_begins,
-                                                       current_ends,
-                                                       pass == 0 ? size_type{0} : num_segments,
-                                                       keys_in.data(),
-                                                       byte_counts,
-                                                       valid_size,
-                                                       size,
-                                                       pass * radix_prefix_bytes,
-                                                       key_rows_per_block);
+                             chars,
+                             input.offset(),
+                             current_indices,
+                             current_begins,
+                             current_ends,
+                             pass == 0 ? size_type{0} : num_segments,
+                             keys_in.data(),
+                             byte_counts,
+                             valid_size,
+                             size,
+                             pass * radix_prefix_bytes,
+                             key_rows_per_block,
+                             bit_range.data());
       }
     };
+    bit_range.set_value_async(key_bit_range{}, stream);
     if (offsets.type().id() == type_id::INT64) {
       launch_keys.template operator()<int64_t>();
     } else {
       launch_keys.template operator()<size_type>();
     }
     CUDF_CUDA_TRY(cudaGetLastError());
+    // Keys sharing every bit cannot reorder rows, and device-wide sorts skip the constant leading
+    // and trailing bits. Shared prefixes make both common enough to pay for this readback.
+    auto const key_bits = bit_range.value(stream);
+    ++synchronization_points;
+    auto const varying_bits = key_bits.any_set ^ key_bits.all_set;
+    auto const begin_bit    = varying_bits == 0 ? 0 : cuda::std::countr_zero(varying_bits);
+    auto const end_bit      = 64 - cuda::std::countl_zero(varying_bits);
     auto const cub_storage_bytes_before = cub_temp_storage.size();
     // Reusing both pairs lets CUB avoid row-sized fixed-output scratch. Only valid_size keys are
     // exposed, so the original-row byte-count sidecar at the tail of keys_in remains untouched.
     auto key_buffers   = cub::DoubleBuffer<std::uint64_t>{keys_in.data(), keys_out.data()};
     auto value_buffers = cub::DoubleBuffer<size_type>{current_indices, other_indices};
-    if (pass == 0) {
-      global_radix_sort(
-        key_buffers, value_buffers, valid_size, ascending, cub_temp_storage, stream);
+    if (varying_bits == 0) {
+      // Every active key is equal, so the current order is already sorted.
+    } else if (pass == 0) {
+      global_radix_sort(key_buffers,
+                        value_buffers,
+                        valid_size,
+                        begin_bit,
+                        end_bit,
+                        ascending,
+                        cub_temp_storage,
+                        stream);
     } else {
       CUDF_CUDA_TRY(cudf::detail::memcpy_async(
         other_indices, current_indices, sizeof(size_type) * valid_size, stream));
@@ -1686,7 +1744,8 @@ void sorted_order(column_view const& input,
           cub::DoubleBuffer<std::uint64_t>{keys_in.data() + begin, keys_out.data() + begin};
         auto run_values =
           cub::DoubleBuffer<size_type>{current_indices + begin, other_indices + begin};
-        global_radix_sort(run_keys, run_values, rows, ascending, cub_temp_storage, stream);
+        global_radix_sort(
+          run_keys, run_values, rows, begin_bit, end_bit, ascending, cub_temp_storage, stream);
         if (run_keys.selector != key_buffers.selector) {
           CUDF_CUDA_TRY(cudf::detail::memcpy_async(key_buffers.Current() + begin,
                                                    run_keys.Current(),
