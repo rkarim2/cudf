@@ -31,6 +31,8 @@
 #include <cub/device/device_segmented_sort.cuh>
 #include <cuda/pipeline>
 #include <cuda/std/bit>
+#include <cuda/std/tuple>
+#include <cuda/std/utility>
 #include <thrust/copy.h>
 #include <thrust/count.h>
 #include <thrust/fill.h>
@@ -189,6 +191,37 @@ __device__ inline bool find_containing_run(size_type position,
   return true;
 }
 
+/// The range [first, last) of sorted disjoint runs that overlap positions [begin, end).
+__device__ inline cuda::std::pair<size_type, size_type> overlapping_runs(
+  size_type const* run_begins,
+  size_type const* run_ends,
+  size_type num_runs,
+  size_type begin,
+  size_type end)
+{
+  auto low  = size_type{0};
+  auto high = num_runs;
+  while (low < high) {
+    auto const middle = low + (high - low) / 2;
+    if (run_ends[middle] <= begin) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  auto const first = low;
+  high             = num_runs;
+  while (low < high) {
+    auto const middle = low + (high - low) / 2;
+    if (run_begins[middle] < end) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return {first, low};
+}
+
 CUDF_KERNEL void reduce_run_remaining_lengths(remaining_length get_remaining,
                                               size_type const* indices,
                                               size_type size,
@@ -200,13 +233,15 @@ CUDF_KERNEL void reduce_run_remaining_lengths(remaining_length get_remaining,
   constexpr size_type tile_items = 1024;
   auto const tile_begin          = static_cast<size_type>(blockIdx.x) * tile_items;
   auto const tile_end            = tile_begin + min(size - tile_begin, tile_items);
-  __shared__ size_type tile_run;
+  __shared__ size_type first_run;
+  __shared__ size_type last_run;
   if (threadIdx.x == 0) {
-    auto const slot = find_run_slot(tile_begin, begins, ends, run_count);
-    tile_run        = slot != invalid_index && ends[slot] >= tile_end ? slot : invalid_index;
+    cuda::std::tie(first_run, last_run) =
+      overlapping_runs(begins, ends, run_count, tile_begin, tile_end);
   }
   __syncthreads();
-  if (tile_run != invalid_index) {
+  if (first_run == last_run) { return; }
+  if (last_run - first_run == 1 && begins[first_run] <= tile_begin && ends[first_run] >= tile_end) {
     remaining_bounds local;
     for (auto position = int64_t{tile_begin} + threadIdx.x; position < tile_end;
          position += blockDim.x) {
@@ -216,19 +251,33 @@ CUDF_KERNEL void reduce_run_remaining_lengths(remaining_length get_remaining,
     __shared__ typename block_reduce::TempStorage scratch;
     auto const reduced = block_reduce(scratch).Reduce(local, combine_remaining_bounds{});
     if (threadIdx.x == 0) {
-      atomicMin(&bounds[tile_run].minimum, reduced.minimum);
-      atomicMax(&bounds[tile_run].maximum, reduced.maximum);
+      atomicMin(&bounds[first_run].minimum, reduced.minimum);
+      atomicMax(&bounds[first_run].maximum, reduced.maximum);
     }
-  } else {
-    // Only tiles crossing run boundaries need per-row atomics. Large runs otherwise contribute
-    // one pair of bounds per tile, avoiding both serial walks and a contended atomic per row.
-    for (auto position = int64_t{tile_begin} + threadIdx.x; position < tile_end;
-         position += blockDim.x) {
-      auto const slot = find_run_slot(static_cast<size_type>(position), begins, ends, run_count);
-      if (slot == invalid_index) { continue; }
-      auto const remaining = get_remaining(indices[position]);
-      atomicMin(&bounds[slot].minimum, remaining.minimum);
-      atomicMax(&bounds[slot].maximum, remaining.maximum);
+    return;
+  }
+  // Tiles crossing run boundaries combine neighbouring lanes of the same run first. Runs are
+  // contiguous, so each warp issues about one atomic pair per run it touches instead of per row.
+  auto const lane = static_cast<int>(threadIdx.x % warp_size);
+  for (auto base = int64_t{tile_begin}; base < tile_end; base += blockDim.x) {
+    auto const position = base + threadIdx.x;
+    auto const slot     = position < tile_end ? find_run_slot(static_cast<size_type>(position),
+                                                          begins + first_run,
+                                                          ends + first_run,
+                                                          last_run - first_run)
+                                              : invalid_index;
+    auto local = slot == invalid_index ? remaining_bounds{} : get_remaining(indices[position]);
+    auto const peers = __match_any_sync(0xffff'ffffu, slot);
+    for (auto offset = 1; offset < warp_size; offset *= 2) {
+      auto const other = remaining_bounds{__shfl_down_sync(0xffff'ffffu, local.minimum, offset),
+                                          __shfl_down_sync(0xffff'ffffu, local.maximum, offset)};
+      if (lane + offset < warp_size && ((peers >> (lane + offset)) & 1u)) {
+        local = combine_remaining_bounds{}(local, other);
+      }
+    }
+    if (slot != invalid_index && lane == __ffs(peers) - 1) {
+      atomicMin(&bounds[first_run + slot].minimum, local.minimum);
+      atomicMax(&bounds[first_run + slot].maximum, local.maximum);
     }
   }
 }
@@ -592,27 +641,8 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
   __shared__ size_type last_run;
   __shared__ __align__(16) size_type block_indices[strings_per_shuffle_cta];
   if (lane == 0) {
-    auto low  = size_type{0};
-    auto high = num_runs;
-    while (low < high) {
-      auto const middle = low + (high - low) / 2;
-      if (run_ends[middle] <= block_begin) {
-        low = middle + 1;
-      } else {
-        high = middle;
-      }
-    }
-    first_run = low;
-    high      = num_runs;
-    while (low < high) {
-      auto const middle = low + (high - low) / 2;
-      if (run_begins[middle] < block_end) {
-        low = middle + 1;
-      } else {
-        high = middle;
-      }
-    }
-    last_run = low;
+    cuda::std::tie(first_run, last_run) =
+      overlapping_runs(run_begins, run_ends, num_runs, block_begin, block_end);
   }
   __syncthreads();
   if (num_runs > 0 && first_run == last_run) { return; }
