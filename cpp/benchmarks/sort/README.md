@@ -1,15 +1,15 @@
 # Experimental single-column string sorting
 
-This branch keeps prefix merge as the default and exposes the faithful segmented
-implementation for manual experiments. These are internal controls, not public cuDF
-API. Multi-column sorting is outside this experiment.
+This branch defaults to segmented sort with RLE finish compaction and average-length
+precision, and keeps prefix merge available as selector `0`. These are internal
+controls, not public cuDF API. Multi-column sorting is outside this experiment.
 
 ## Runtime controls
 
 | Environment variable | Supported values | Default |
 |---|---|---|
-| `LIBCUDF_STRING_SORT_ALGORITHM` | `0`: prefix merge; `1`: segmented; `2`: segmented with terminal exact-duplicate elimination; `3`: segmented with RLE finish compaction | `0` |
-| `LIBCUDF_SEGMENTED_STRING_SORT_LEXIC_PRECISION` | Maximum number of eight-byte radix passes, `1..255`, or `avg` for the average valid string length rounded down to whole eight-byte words, minimum 1 | `1` |
+| `LIBCUDF_STRING_SORT_ALGORITHM` | `0`: prefix merge; `1`: segmented; `2`: segmented with terminal exact-duplicate elimination; `3`: segmented with RLE finish compaction | `3` |
+| `LIBCUDF_SEGMENTED_STRING_SORT_LEXIC_PRECISION` | Maximum number of eight-byte radix passes, `1..255`, or `avg` for the average valid string length rounded down to whole eight-byte words, minimum 1 | `avg` |
 | `LIBCUDF_SEGMENTED_STRING_SORT_RADIX_RUN_MIN` | Minimum tied-run length eligible for another radix pass, `2..1048576` | `512` |
 | `LIBCUDF_SEGMENTED_STRING_SORT_TRACE` | `0`: off; `1`: configuration and per-pass/finish statistics on stderr | `0` |
 
@@ -108,6 +108,6 @@ env LIBCUDF_STRING_SORT_ALGORITHM=1 \
   cpp/build/latest/gtests/SORT_TEST --gtest_filter=StringSort.*
 ```
 
-Repeat for selectors `0` and `2`. Run full `SORT_TEST` before accepting implementation
+Repeat for selectors `0`, `2` and `3`. Run full `SORT_TEST` before accepting implementation
 changes. Keep source-default results
-(precision `1`, cutoff `512`, chunk size `512`) separate from tuned results.
+(selector `3`, precision `avg`, cutoff `512`) separate from tuned results.
