@@ -60,6 +60,11 @@ constexpr size_type strings_per_shuffle_cta    = 2048;
 constexpr size_type shuffle_copy_bytes         = 2048;
 constexpr size_type shuffle_pipeline_stages    = 2;
 constexpr size_type cub_pos_key_avg_span_limit = 2048;
+// CUB's segmented sort gives each segment one CTA, so its time follows the largest segment.
+// Device-wide radix sorts of the few runs at least this long run one after another and win while
+// the largest run has at least large_run_min rows per such run.
+constexpr size_type large_run_min      = 4096;
+constexpr size_type maximum_large_runs = 8;
 
 __device__ constexpr std::uint64_t byte_swap(std::uint64_t value)
 {
@@ -86,6 +91,22 @@ struct refinement_counts {
   size_type finish_rows{};
   size_type minimum_prefix{maximum_string_size};
   size_type maximum_prefix{};
+  // Continuing runs of at least large_run_min rows; bounds are recorded until the arrays fill.
+  size_type large_runs{};
+  size_type large_begins[maximum_large_runs]{};
+  size_type large_ends[maximum_large_runs]{};
+};
+
+/// Empties segments of at least excluded_rows rows, which are sorted device-wide instead.
+struct segment_end_excluding_large_runs {
+  size_type const* begins;
+  size_type const* ends;
+  size_type excluded_rows;
+
+  __device__ size_type operator()(size_type segment) const
+  {
+    return ends[segment] - begins[segment] >= excluded_rows ? begins[segment] : ends[segment];
+  }
 };
 
 struct remaining_bounds {
@@ -297,6 +318,13 @@ CUDF_KERNEL void classify_tied_runs(remaining_bounds const* bounds,
     continuing_begins[slot] = begin;
     continuing_ends[slot]   = end;
     atomicAdd(&refinement->continuing_rows, end - begin);
+    if (end - begin >= large_run_min) {
+      auto const large = atomicAdd(&refinement->large_runs, size_type{1});
+      if (large < maximum_large_runs) {
+        refinement->large_begins[large] = begin;
+        refinement->large_ends[large]   = end;
+      }
+    }
     return;
   }
 
@@ -1005,15 +1033,16 @@ CUDF_KERNEL void expand_rle_sorted_flat(GetCompactId get_c,
   }
 }
 
-inline void segmented_key_sort(cub::DoubleBuffer<std::uint64_t>& keys,
-                               cub::DoubleBuffer<size_type>& values,
-                               size_type size,
-                               size_type num_segments,
-                               size_type const* segment_begins,
-                               size_type const* segment_ends,
-                               bool ascending,
-                               rmm::device_buffer& temp_storage,
-                               cuda::stream_ref stream)
+template <typename EndIterator>
+void segmented_key_sort(cub::DoubleBuffer<std::uint64_t>& keys,
+                        cub::DoubleBuffer<size_type>& values,
+                        size_type size,
+                        size_type num_segments,
+                        size_type const* segment_begins,
+                        EndIterator segment_ends,
+                        bool ascending,
+                        rmm::device_buffer& temp_storage,
+                        cuda::stream_ref stream)
 {
   std::size_t temp_storage_bytes = 0;
   auto invoke                    = [&](void* temp_storage) {
@@ -1201,6 +1230,7 @@ void sorted_order(column_view const& input,
       : strings_per_shuffle_cta;
   auto cub_temp_storage = rmm::device_buffer{};
   size_type num_segments{1};
+  refinement_counts continuing{};
   // This counts algorithm-visible workspace allocations rather than upstream pool growth. It makes
   // stage-to-stage buffer lifetime changes observable without replacing the caller's memory
   // resource.
@@ -1262,15 +1292,49 @@ void sorted_order(column_view const& input,
         other_indices, current_indices, sizeof(size_type) * valid_size, stream));
       // The source lets CUB choose its result buffer, avoiding fixed-output copies and row-sized
       // scratch. Both index buffers contain inactive rows because CUB only touches active runs.
-      segmented_key_sort(key_buffers,
-                         value_buffers,
-                         valid_size,
-                         num_segments,
-                         current_begins,
-                         current_ends,
-                         ascending,
-                         cub_temp_storage,
-                         stream);
+      auto largest_run = size_type{0};
+      for (size_type run = 0; run < std::min(continuing.large_runs, maximum_large_runs); ++run) {
+        largest_run =
+          std::max(largest_run, continuing.large_ends[run] - continuing.large_begins[run]);
+      }
+      auto const radix_runs = continuing.large_runs <= maximum_large_runs &&
+                                  largest_run >= large_run_min * continuing.large_runs
+                                ? continuing.large_runs
+                                : size_type{0};
+      if (radix_runs < num_segments) {
+        auto const segment_ends = cudf::detail::make_counting_transform_iterator(
+          size_type{0},
+          segment_end_excluding_large_runs{
+            current_begins, current_ends, radix_runs > 0 ? large_run_min : maximum_string_size});
+        segmented_key_sort(key_buffers,
+                           value_buffers,
+                           valid_size,
+                           num_segments,
+                           current_begins,
+                           segment_ends,
+                           ascending,
+                           cub_temp_storage,
+                           stream);
+      }
+      for (size_type run = 0; run < radix_runs; ++run) {
+        auto const begin = continuing.large_begins[run];
+        auto const rows  = continuing.large_ends[run] - begin;
+        auto run_keys =
+          cub::DoubleBuffer<std::uint64_t>{keys_in.data() + begin, keys_out.data() + begin};
+        auto run_values =
+          cub::DoubleBuffer<size_type>{current_indices + begin, other_indices + begin};
+        global_radix_sort(run_keys, run_values, rows, ascending, cub_temp_storage, stream);
+        if (run_keys.selector != key_buffers.selector) {
+          CUDF_CUDA_TRY(cudf::detail::memcpy_async(key_buffers.Current() + begin,
+                                                   run_keys.Current(),
+                                                   sizeof(std::uint64_t) * rows,
+                                                   stream));
+          CUDF_CUDA_TRY(cudf::detail::memcpy_async(value_buffers.Current() + begin,
+                                                   run_values.Current(),
+                                                   sizeof(size_type) * rows,
+                                                   stream));
+        }
+      }
     }
     auto* sorted_keys = key_buffers.Current();
     if (value_buffers.Current() != current_indices) { std::swap(current_indices, other_indices); }
@@ -1381,6 +1445,7 @@ void sorted_order(column_view const& input,
       if (pass + 1 == maximum_radix_passes && tuning.trace) { ++trace_readbacks; }
     }
     num_segments = observed.continuing_runs;
+    continuing   = observed;
     if (num_segments > 0) {
       thrust::sort_by_key(exec, next_begins, next_begins + num_segments, next_ends);
     }
