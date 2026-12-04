@@ -1622,7 +1622,7 @@ void sorted_order(column_view const& input,
   auto* byte_counts = reinterpret_cast<std::uint8_t*>(keys_in.data() + valid_size);
 
   // Continuing runs contain at least radix_run_min rows; cutoff runs never enter these arrays.
-  // Reserve one slot for the virtual first-pass run even on smaller inputs.
+  // Keep at least one slot so small inputs still get valid run buffers.
   auto const maximum_continuing_runs = std::max(size_type{1}, valid_size / radix_run_min);
   auto begins_a = rmm::device_uvector<size_type>(maximum_continuing_runs, stream, temp_mr);
   auto ends_a   = rmm::device_uvector<size_type>(maximum_continuing_runs, stream, temp_mr);
@@ -1641,12 +1641,9 @@ void sorted_order(column_view const& input,
   auto final_ends         = rmm::device_uvector<size_type>(maximum_finish_items, stream, temp_mr);
   auto final_prefix_bytes = rmm::device_uvector<size_type>(maximum_finish_items, stream, temp_mr);
   auto counts = cudf::detail::device_scalar<finish_counts>(finish_counts{}, stream, temp_mr);
-  auto refinement =
-    cudf::detail::device_scalar<refinement_counts>(refinement_counts{}, stream, temp_mr);
-  auto bit_range = cudf::detail::device_scalar<key_bit_range>(key_bit_range{}, stream, temp_mr);
-
-  thrust::fill_n(exec, begins_a.begin(), 1, size_type{0});
-  thrust::fill_n(exec, ends_a.begin(), 1, valid_size);
+  // Each pass resets these before use; initial values would only add host round trips.
+  auto refinement = cudf::detail::device_scalar<refinement_counts>(stream, temp_mr);
+  auto bit_range  = cudf::detail::device_scalar<key_bit_range>(stream, temp_mr);
 
   auto* current_indices        = indices_a.data();
   auto* other_indices          = indices_b.data();
