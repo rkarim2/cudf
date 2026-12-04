@@ -32,6 +32,7 @@
 #include <cub/device/device_segmented_sort.cuh>
 #include <cuda/__execution/tune.h>
 #include <cuda/pipeline>
+#include <cuda/std/bit>
 #include <cuda/std/execution>
 #include <cuda/std/tuple>
 #include <thrust/copy.h>
@@ -65,6 +66,7 @@ constexpr size_type cub_pos_key_avg_span_limit = 2048;
 // the largest run has at least large_run_min rows per such run.
 constexpr size_type large_run_min      = 4096;
 constexpr size_type maximum_large_runs = 8;
+constexpr size_type endpoint_radix_min = 16384;
 
 __device__ constexpr std::uint64_t byte_swap(std::uint64_t value)
 {
@@ -1362,7 +1364,32 @@ void sorted_order(column_view const& input,
     if (candidate_count > 0) {
       auto* ordered_begins = run_begins;
       auto* ordered_ends   = run_ends;
-      if (candidate_count > 1) {
+      if (candidate_count >= endpoint_radix_min) {
+        // The batched sort below gives each endpoint list one CTA. Many endpoints sort faster
+        // device-wide on just the bits a row position needs.
+        ordered_begins            = reinterpret_cast<size_type*>(keys_out.data());
+        ordered_ends              = ordered_begins + endpoint_capacity;
+        auto const end_bit        = cuda::std::bit_width(static_cast<std::uint32_t>(valid_size));
+        auto const sort_positions = [&](size_type const* positions, size_type* sorted) {
+          std::size_t bytes = 0;
+          CUDF_CUDA_TRY(cub::DeviceRadixSort::SortKeys(
+            nullptr, bytes, positions, sorted, candidate_count, 0, end_bit, stream.get()));
+          if (bytes > cub_temp_storage.size()) {
+            cub_temp_storage = rmm::device_buffer(bytes, stream, temp_mr);
+            ++allocation_count;
+          }
+          CUDF_CUDA_TRY(cub::DeviceRadixSort::SortKeys(cub_temp_storage.data(),
+                                                       bytes,
+                                                       positions,
+                                                       sorted,
+                                                       candidate_count,
+                                                       0,
+                                                       end_bit,
+                                                       stream.get()));
+        };
+        sort_positions(run_begins, ordered_begins);
+        sort_positions(run_ends, ordered_ends);
+      } else if (candidate_count > 1) {
         // Disjoint runs have the same begin/end order. Batching their independent endpoint sorts
         // matches the source pipeline and avoids two separate sorting workspaces and launches.
         // Prefix keys are dead after endpoint detection, so a key buffer holds the output.
