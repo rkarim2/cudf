@@ -509,10 +509,11 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
                                       std::uint8_t* byte_counts,
                                       size_type valid_size,
                                       size_type col_size,
-                                      size_type byte_offset)
+                                      size_type byte_offset,
+                                      size_type rows_per_block)
 {
-  auto const block_begin = static_cast<size_type>(blockIdx.x) * strings_per_shuffle_cta;
-  auto const block_rows  = min(strings_per_shuffle_cta, valid_size - block_begin);
+  auto const block_begin = static_cast<size_type>(blockIdx.x) * rows_per_block;
+  auto const block_rows  = min(rows_per_block, valid_size - block_begin);
   auto const block_end   = block_begin + block_rows;
   auto const lane        = static_cast<size_type>(threadIdx.x);
   auto const threads     = static_cast<size_type>(blockDim.x);
@@ -547,10 +548,10 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
 
   // The source amortizes each CTA over 2,048 rows. Shared index staging and a block-local run
   // interval avoid launching a CTA per 256 rows and searching every run for every input row.
-  if (block_rows == strings_per_shuffle_cta) {
+  if (block_rows == rows_per_block) {
     auto const* input_vectors = reinterpret_cast<int4 const*>(indices + block_begin);
     auto* shared_vectors      = reinterpret_cast<int4*>(block_indices);
-    for (auto index = lane; index < strings_per_shuffle_cta / 4; index += threads) {
+    for (auto index = lane; index < rows_per_block / 4; index += threads) {
       shared_vectors[index] = input_vectors[index];
     }
   } else {
@@ -1192,9 +1193,12 @@ void sorted_order(column_view const& input,
   auto* next_begins            = begins_b.data();
   auto* next_ends              = ends_b.data();
   auto const config            = cudf::detail::grid_1d{valid_size, 256};
-  auto const first_pass_config = cudf::detail::grid_1d{
-    valid_size, shuffle_block_size, strings_per_shuffle_cta / shuffle_block_size};
-  auto const num_sms           = cudf::detail::num_multiprocessors();
+  // Long key-extraction CTAs amortize staging and run searches, but when they cannot reach every
+  // SM, one row per thread keeps the device busy instead.
+  auto const key_rows_per_block =
+    valid_size < strings_per_shuffle_cta * cudf::detail::num_multiprocessors()
+      ? shuffle_block_size
+      : strings_per_shuffle_cta;
   auto cub_temp_storage = rmm::device_buffer{};
   size_type num_segments{1};
   // This counts algorithm-visible workspace allocations rather than upstream pool growth. It makes
@@ -1214,18 +1218,17 @@ void sorted_order(column_view const& input,
                0,
                stream.get()>>>(typed_offsets, chars, valid_size, keys_in.data(), byte_counts);
         };
-        // Long CTAs amortize the staging pipeline, but when they cannot reach every SM, one row
-        // per thread keeps the device busy instead.
-        if (valid_size < strings_per_shuffle_cta * num_sms) {
+        if (key_rows_per_block == shuffle_block_size) {
           launch_first.template operator()<shuffle_block_size>();
         } else {
           launch_first.template operator()<strings_per_shuffle_cta>();
         }
       } else {
-        make_subsequent_keys<Offset><<<first_pass_config.num_blocks,
-                                       first_pass_config.num_threads_per_block,
-                                       0,
-                                       stream.get()>>>(offsets.head<Offset>(),
+        make_subsequent_keys<Offset>
+          <<<cudf::util::div_rounding_up_safe(valid_size, key_rows_per_block),
+             shuffle_block_size,
+             0,
+             stream.get()>>>(offsets.head<Offset>(),
                                                        chars,
                                                        input.offset(),
                                                        current_indices,
@@ -1236,7 +1239,8 @@ void sorted_order(column_view const& input,
                                                        byte_counts,
                                                        valid_size,
                                                        size,
-                                                       pass * radix_prefix_bytes);
+                                                       pass * radix_prefix_bytes,
+                                                       key_rows_per_block);
       }
     };
     if (offsets.type().id() == type_id::INT64) {
