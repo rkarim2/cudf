@@ -338,7 +338,11 @@ CUDF_KERNEL void classify_tied_runs(remaining_bounds const* bounds,
                                     refinement_counts* refinement,
                                     finish_counts* finish)
 {
-  auto const run = static_cast<size_type>(blockIdx.x);
+  // Exact-duplicate verification reads every row with a CTA per run; classification alone needs
+  // one thread per run.
+  auto const run = static_cast<size_type>(
+    eliminate_exact_duplicates ? blockIdx.x : cudf::detail::grid_1d::global_thread_id());
+  auto const leader = !eliminate_exact_duplicates || threadIdx.x == 0;
   if (run >= candidate_count) { return; }
   auto const begin = candidate_begins[run];
   auto const end   = candidate_ends[run];
@@ -350,12 +354,12 @@ CUDF_KERNEL void classify_tied_runs(remaining_bounds const* bounds,
 
   auto const full_chunk    = minimum_bytes >= radix_prefix_bytes;
   auto const proven_prefix = full_chunk ? byte_offset + radix_prefix_bytes : byte_offset;
-  if (trace && threadIdx.x == 0) {
+  if (trace && leader) {
     atomicMin(&refinement->minimum_prefix, proven_prefix);
     atomicMax(&refinement->maximum_prefix, proven_prefix);
   }
   if (maximum_bytes <= radix_prefix_bytes && minimum_bytes == maximum_bytes) {
-    if (threadIdx.x == 0) {
+    if (leader) {
       atomicAdd(&refinement->completed_runs, size_type{1});
       if (trace) { atomicAdd(&refinement->completed_rows, end - begin); }
     }
@@ -363,7 +367,7 @@ CUDF_KERNEL void classify_tied_runs(remaining_bounds const* bounds,
   }
 
   if (full_chunk && !last_pass && end - begin >= radix_run_min) {
-    if (threadIdx.x != 0) { return; }
+    if (!leader) { return; }
     auto const slot         = atomicAdd(&refinement->continuing_runs, size_type{1});
     continuing_begins[slot] = begin;
     continuing_ends[slot]   = end;
@@ -395,8 +399,6 @@ CUDF_KERNEL void classify_tied_runs(remaining_bounds const* bounds,
       if (trace) { atomicAdd(&refinement->completed_rows, end - begin); }
       return;
     }
-  } else {
-    if (threadIdx.x != 0) { return; }
   }
 
   auto const slot          = atomicAdd(&finish->segments, size_type{1});
@@ -1522,24 +1524,27 @@ void sorted_order(column_view const& input,
                                                      bounds);
       auto const last_pass             = pass + 1 == maximum_radix_passes;
       auto const launch_classification = [&]<bool eliminate_duplicates>() {
+        auto const blocks = eliminate_duplicates
+                              ? candidate_count
+                              : cudf::util::div_rounding_up_safe(candidate_count, size_type{256});
         classify_tied_runs<eliminate_duplicates>
-          <<<candidate_count, 256, 0, stream.get()>>>(bounds,
-                                                      comparator.d_column,
-                                                      current_indices,
-                                                      ordered_begins,
-                                                      ordered_ends,
-                                                      candidate_count,
-                                                      pass * radix_prefix_bytes,
-                                                      radix_run_min,
-                                                      last_pass,
-                                                      tuning.trace,
-                                                      next_begins,
-                                                      next_ends,
-                                                      final_begins.data(),
-                                                      final_ends.data(),
-                                                      final_prefix_bytes.data(),
-                                                      refinement.data(),
-                                                      counts.data());
+          <<<blocks, 256, 0, stream.get()>>>(bounds,
+                                             comparator.d_column,
+                                             current_indices,
+                                             ordered_begins,
+                                             ordered_ends,
+                                             candidate_count,
+                                             pass * radix_prefix_bytes,
+                                             radix_run_min,
+                                             last_pass,
+                                             tuning.trace,
+                                             next_begins,
+                                             next_ends,
+                                             final_begins.data(),
+                                             final_ends.data(),
+                                             final_prefix_bytes.data(),
+                                             refinement.data(),
+                                             counts.data());
       };
       if (tuning.eliminate_exact_duplicates) {
         launch_classification.template operator()<true>();
@@ -1558,7 +1563,7 @@ void sorted_order(column_view const& input,
     }
     num_segments = observed.continuing_runs;
     continuing   = observed;
-    if (num_segments > 0) {
+    if (num_segments > 1) {
       thrust::sort_by_key(exec, next_begins, next_begins + num_segments, next_ends);
     }
     if (tuning.trace) {
