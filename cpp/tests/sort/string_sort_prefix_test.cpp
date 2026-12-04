@@ -383,15 +383,15 @@ TEST_F(StringSort, AlgorithmSelectorParsing)
   using cudf::detail::parse_string_sort_algorithm;
   using cudf::detail::string_sort_algorithm;
 
-  EXPECT_EQ(parse_string_sort_algorithm(nullptr), string_sort_algorithm::PREFIX);
-  EXPECT_EQ(parse_string_sort_algorithm(""), string_sort_algorithm::PREFIX);
+  EXPECT_EQ(parse_string_sort_algorithm(nullptr), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
+  EXPECT_EQ(parse_string_sort_algorithm(""), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
   EXPECT_EQ(parse_string_sort_algorithm("0"), string_sort_algorithm::PREFIX);
   EXPECT_EQ(parse_string_sort_algorithm("1"), string_sort_algorithm::SEGMENTED);
   EXPECT_EQ(parse_string_sort_algorithm("2"), string_sort_algorithm::SEGMENTED_RLE);
   EXPECT_EQ(parse_string_sort_algorithm("3"), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
-  EXPECT_EQ(parse_string_sort_algorithm("4"), string_sort_algorithm::PREFIX);
-  EXPECT_EQ(parse_string_sort_algorithm("-1"), string_sort_algorithm::PREFIX);
-  EXPECT_EQ(parse_string_sort_algorithm("invalid"), string_sort_algorithm::PREFIX);
+  EXPECT_EQ(parse_string_sort_algorithm("4"), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
+  EXPECT_EQ(parse_string_sort_algorithm("-1"), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
+  EXPECT_EQ(parse_string_sort_algorithm("invalid"), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
 }
 
 TEST_F(StringSort, SegmentedTuningSelectorParsing)
@@ -401,7 +401,7 @@ TEST_F(StringSort, SegmentedTuningSelectorParsing)
 
   auto const defaults =
     parse_segmented_string_sort_config(string_sort_algorithm::SEGMENTED, nullptr, nullptr, nullptr);
-  EXPECT_EQ(defaults.lexic_precision, 1);
+  EXPECT_EQ(defaults.lexic_precision, 0);
   EXPECT_EQ(defaults.radix_run_min, 512);
   EXPECT_FALSE(defaults.eliminate_exact_duplicates);
   EXPECT_FALSE(defaults.rle_compact_finish);
@@ -416,7 +416,7 @@ TEST_F(StringSort, SegmentedTuningSelectorParsing)
 
   auto const compatibility =
     parse_segmented_string_sort_config(string_sort_algorithm::SEGMENTED_RLE, "0", "1048577", "2");
-  EXPECT_EQ(compatibility.lexic_precision, 1);
+  EXPECT_EQ(compatibility.lexic_precision, 0);
   EXPECT_EQ(compatibility.radix_run_min, 512);
   EXPECT_TRUE(compatibility.eliminate_exact_duplicates);
   EXPECT_FALSE(compatibility.rle_compact_finish);

@@ -18,7 +18,7 @@ enum class string_sort_algorithm { PREFIX, SEGMENTED, SEGMENTED_RLE, SEGMENTED_C
 
 struct segmented_string_sort_config {
   // Zero selects the average valid string length rounded down to whole radix words for each sort.
-  int lexic_precision{1};
+  int lexic_precision{0};
   int radix_run_min{512};
   bool eliminate_exact_duplicates{false};
   bool rle_compact_finish{false};
@@ -51,7 +51,7 @@ struct segmented_string_sort_config {
   config.lexic_precision =
     lexic_precision != nullptr && std::string_view{lexic_precision} == "avg"
       ? 0
-      : parse_integer_setting(lexic_precision, 1, 255, 1);
+      : parse_integer_setting(lexic_precision, 1, 255, 0);
   config.radix_run_min              = parse_integer_setting(radix_run_min, 2, 1 << 20, 512);
   config.eliminate_exact_duplicates = algorithm == string_sort_algorithm::SEGMENTED_RLE;
   config.rle_compact_finish         = algorithm == string_sort_algorithm::SEGMENTED_COMPACT_RLE;
@@ -62,16 +62,17 @@ struct segmented_string_sort_config {
 /**
  * @brief Parses `LIBCUDF_STRING_SORT_ALGORITHM`.
  *
- * Unset and invalid values select the production prefix implementation.
+ * Unset and invalid values select segmented sort with RLE finish compaction; `0` selects the
+ * production prefix implementation.
  */
 [[nodiscard]] inline string_sort_algorithm parse_string_sort_algorithm(char const* value)
 {
-  if (value == nullptr) { return string_sort_algorithm::PREFIX; }
+  if (value == nullptr) { return string_sort_algorithm::SEGMENTED_COMPACT_RLE; }
   auto const setting = std::string_view{value};
+  if (setting == "0") { return string_sort_algorithm::PREFIX; }
   if (setting == "1") { return string_sort_algorithm::SEGMENTED; }
   if (setting == "2") { return string_sort_algorithm::SEGMENTED_RLE; }
-  if (setting == "3") { return string_sort_algorithm::SEGMENTED_COMPACT_RLE; }
-  return string_sort_algorithm::PREFIX;
+  return string_sort_algorithm::SEGMENTED_COMPACT_RLE;
 }
 
 /**
