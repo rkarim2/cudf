@@ -1069,10 +1069,10 @@ inline void global_radix_sort(cub::DoubleBuffer<std::uint64_t>& keys,
 }
 
 /**
- * @brief Radix passes needed to cover the average valid string, clamped to the configured range.
+ * @brief Radix passes covering the average valid string length, rounded down to whole 8-byte words.
  *
  * Null rows hold no bytes, so the sliced byte total divided by the valid row count is the average
- * length of the strings being sorted.
+ * length of the strings being sorted. The result is at least one pass and at most 255.
  */
 [[nodiscard]] inline size_type average_length_precision(column_view const& offsets,
                                                         size_type offset,
@@ -1085,7 +1085,7 @@ inline void global_radix_sort(cub::DoubleBuffer<std::uint64_t>& keys,
                      cudf::strings::detail::get_offset_value(offsets, offset, stream);
   auto const word_bytes = static_cast<int64_t>(valid_size) * radix_prefix_bytes;
   return static_cast<size_type>(
-    std::clamp<int64_t>((bytes + word_bytes - 1) / word_bytes, int64_t{1}, int64_t{255}));
+    std::clamp<int64_t>(bytes / word_bytes, int64_t{1}, int64_t{255}));
 }
 
 /**
