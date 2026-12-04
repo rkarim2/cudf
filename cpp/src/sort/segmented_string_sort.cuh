@@ -26,6 +26,7 @@
 
 #include <cooperative_groups.h>
 #include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
 #include <cub/device/device_merge_sort.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
@@ -288,35 +289,43 @@ CUDF_KERNEL void mark_tied_run_endpoints(std::uint64_t const* sorted_keys,
                                          size_type* candidate_ends,
                                          refinement_counts* counts)
 {
-  auto const position = cudf::detail::grid_1d::global_thread_id();
-  if (position >= size) { return; }
-
-  auto segment_begin = size_type{};
-  auto segment_end   = size_type{};
-  if (!find_containing_run(position,
-                           previous_begins,
-                           previous_ends,
-                           previous_run_count,
-                           size,
-                           segment_begin,
-                           segment_end)) {
-    return;
+  auto const position = static_cast<size_type>(cudf::detail::grid_1d::global_thread_id());
+  auto segment_begin  = size_type{};
+  auto segment_end    = size_type{};
+  auto begins_tie     = false;
+  auto ends_tie       = false;
+  if (position < size && find_containing_run(position,
+                                             previous_begins,
+                                             previous_ends,
+                                             previous_run_count,
+                                             size,
+                                             segment_begin,
+                                             segment_end)) {
+    begins_tie = position + 1 < segment_end && sorted_keys[position] == sorted_keys[position + 1] &&
+                 (position == segment_begin || sorted_keys[position - 1] != sorted_keys[position]);
+    ends_tie = position > segment_begin && sorted_keys[position - 1] == sorted_keys[position] &&
+               (position + 1 == segment_end || sorted_keys[position] != sorted_keys[position + 1]);
   }
 
-  auto const begins_tie =
-    position + 1 < segment_end && sorted_keys[position] == sorted_keys[position + 1] &&
-    (position == segment_begin || sorted_keys[position - 1] != sorted_keys[position]);
-  auto const ends_tie =
-    position > segment_begin && sorted_keys[position - 1] == sorted_keys[position] &&
-    (position + 1 == segment_end || sorted_keys[position] != sorted_keys[position + 1]);
-  if (begins_tie) {
-    auto const slot        = atomicAdd(&counts->candidate_starts, size_type{1});
-    candidate_begins[slot] = position;
+  if (!__syncthreads_or(begins_tie || ends_tie)) { return; }
+  // One atomic pair per CTA: begin counts in the low 16 bits, end counts in the high 16 bits.
+  using block_scan = cub::BlockScan<size_type, 256>;
+  __shared__ typename block_scan::TempStorage scan_storage;
+  __shared__ size_type begin_base;
+  __shared__ size_type end_base;
+  auto offsets = size_type{};
+  auto totals  = size_type{};
+  block_scan(scan_storage)
+    .ExclusiveSum(static_cast<size_type>(begins_tie) | (static_cast<size_type>(ends_tie) << 16),
+                  offsets,
+                  totals);
+  if (threadIdx.x == 0) {
+    begin_base = atomicAdd(&counts->candidate_starts, totals & 0xffff);
+    end_base   = atomicAdd(&counts->candidate_ends, totals >> 16);
   }
-  if (ends_tie) {
-    auto const slot      = atomicAdd(&counts->candidate_ends, size_type{1});
-    candidate_ends[slot] = position + 1;
-  }
+  __syncthreads();
+  if (begins_tie) { candidate_begins[begin_base + (offsets & 0xffff)] = position; }
+  if (ends_tie) { candidate_ends[end_base + (offsets >> 16)] = position + 1; }
 }
 
 template <bool eliminate_exact_duplicates>
