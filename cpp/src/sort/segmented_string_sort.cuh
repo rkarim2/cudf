@@ -233,9 +233,10 @@ CUDF_KERNEL void reduce_run_remaining_lengths(remaining_length get_remaining,
                                               size_type size,
                                               size_type const* begins,
                                               size_type const* ends,
-                                              size_type run_count,
+                                              refinement_counts const* counts,
                                               remaining_bounds* bounds)
 {
+  auto const run_count           = counts->candidate_starts;
   constexpr size_type tile_items = 1024;
   auto const tile_begin          = static_cast<size_type>(blockIdx.x) * tile_items;
   auto const tile_end            = tile_begin + min(size - tile_begin, tile_items);
@@ -350,7 +351,8 @@ CUDF_KERNEL void scatter_tied_run_endpoints(std::uint32_t const* begin_words,
                                             std::uint64_t const* word_offsets,
                                             size_type num_words,
                                             size_type* begins,
-                                            size_type* ends)
+                                            size_type* ends,
+                                            remaining_bounds* bounds)
 {
   auto const word = static_cast<size_type>(cudf::detail::grid_1d::global_thread_id());
   if (word >= num_words) { return; }
@@ -358,6 +360,7 @@ CUDF_KERNEL void scatter_tied_run_endpoints(std::uint32_t const* begin_words,
   auto begin_rank   = static_cast<size_type>(offset & 0xffff'ffffu);
   auto end_rank     = static_cast<size_type>(offset >> 32);
   for (auto bits = begin_words[word]; bits != 0; bits &= bits - 1) {
+    bounds[begin_rank]   = remaining_bounds{};
     begins[begin_rank++] = word * warp_size + __ffs(bits) - 1;
   }
   for (auto bits = end_words[word]; bits != 0; bits &= bits - 1) {
@@ -371,7 +374,6 @@ CUDF_KERNEL void classify_tied_runs(remaining_bounds const* bounds,
                                     size_type const* indices,
                                     size_type const* candidate_begins,
                                     size_type const* candidate_ends,
-                                    size_type candidate_count,
                                     size_type byte_offset,
                                     size_type radix_run_min,
                                     bool last_pass,
@@ -389,7 +391,7 @@ CUDF_KERNEL void classify_tied_runs(remaining_bounds const* bounds,
   auto const run = static_cast<size_type>(
     eliminate_exact_duplicates ? blockIdx.x : cudf::detail::grid_1d::global_thread_id());
   auto const leader = !eliminate_exact_duplicates || threadIdx.x == 0;
-  if (run >= candidate_count) { return; }
+  if (run >= refinement->candidate_starts) { return; }
   auto const begin = candidate_begins[run];
   auto const end   = candidate_ends[run];
 
@@ -2055,14 +2057,16 @@ void sorted_order(column_view const& input,
       refinement.data());
     CUDF_CUDA_TRY(cudaGetLastError());
 
-    auto observed = refinement.value(stream);
-    ++synchronization_points;
-    CUDF_EXPECTS(observed.candidate_starts == observed.candidate_ends,
-                 "Segmented string sort produced mismatched run endpoints");
-    auto const candidate_count = observed.candidate_starts;
+    // Later kernels read the tied-run count on the device. Only duplicate verification, which
+    // gives each run a CTA, needs it on the host before classification.
+    auto observed        = refinement_counts{};
+    auto candidate_count = valid_size;
+    if (tuning.eliminate_exact_duplicates) {
+      observed = refinement.value(stream);
+      ++synchronization_points;
+      candidate_count = observed.candidate_starts;
+    }
     if (candidate_count > 0) {
-      auto* ordered_begins = run_begins;
-      auto* ordered_ends   = run_ends;
       auto const word_counts = cudf::detail::make_counting_transform_iterator(
         size_type{0}, endpoint_word_counts{begin_words, end_words});
       std::size_t scan_bytes = 0;
@@ -2078,18 +2082,17 @@ void sorted_order(column_view const& input,
                                                   endpoint_offsets,
                                                   endpoint_words,
                                                   stream.get()));
+      // A run can span the entire column. Tiling distributes its length proof across blocks instead
+      // of making one classification block walk millions of rows. Prefix keys are dead
+      // until the next extraction, so their storage holds these two-word bounds without allocation.
+      static_assert(sizeof(remaining_bounds) == sizeof(std::uint64_t));
+      auto* bounds           = reinterpret_cast<remaining_bounds*>(keys_in.data());
       auto const word_config = cudf::detail::grid_1d{endpoint_words, 256};
       scatter_tied_run_endpoints<<<word_config.num_blocks,
                                    word_config.num_threads_per_block,
                                    0,
                                    stream.get()>>>(
-        begin_words, end_words, endpoint_offsets, endpoint_words, run_begins, run_ends);
-      // A run can span the entire column. Tiling distributes its length proof across blocks instead
-      // of making one classification block walk millions of rows. Prefix keys are dead
-      // until the next extraction, so their storage holds these two-word bounds without allocation.
-      static_assert(sizeof(remaining_bounds) == sizeof(std::uint64_t));
-      auto* bounds = reinterpret_cast<remaining_bounds*>(keys_in.data());
-      thrust::fill_n(exec, bounds, candidate_count, remaining_bounds{});
+        begin_words, end_words, endpoint_offsets, endpoint_words, run_begins, run_ends, bounds);
       auto const bounds_config = cudf::detail::grid_1d{valid_size, 256, 4};
       reduce_run_remaining_lengths<<<bounds_config.num_blocks,
                                      bounds_config.num_threads_per_block,
@@ -2097,22 +2100,24 @@ void sorted_order(column_view const& input,
                                      stream.get()>>>(remaining_length{byte_counts},
                                                      current_indices,
                                                      valid_size,
-                                                     ordered_begins,
-                                                     ordered_ends,
-                                                     candidate_count,
+                                                     run_begins,
+                                                     run_ends,
+                                                     refinement.data(),
                                                      bounds);
       auto const last_pass             = pass + 1 == maximum_radix_passes;
       auto const launch_classification = [&]<bool eliminate_duplicates>() {
-        auto const blocks = eliminate_duplicates
-                              ? candidate_count
-                              : cudf::util::div_rounding_up_safe(candidate_count, size_type{256});
+        // Every tied run holds at least two rows, so half the rows bound the run count.
+        auto const blocks =
+          eliminate_duplicates
+            ? candidate_count
+            : std::max(size_type{1},
+                       cudf::util::div_rounding_up_safe(endpoint_capacity, size_type{256}));
         classify_tied_runs<eliminate_duplicates>
           <<<blocks, 256, 0, stream.get()>>>(bounds,
                                              comparator.d_column,
                                              current_indices,
-                                             ordered_begins,
-                                             ordered_ends,
-                                             candidate_count,
+                                             run_begins,
+                                             run_ends,
                                              byte_offset,
                                              radix_run_min,
                                              last_pass,
@@ -2139,7 +2144,10 @@ void sorted_order(column_view const& input,
       observed = refinement.value(stream);
       ++synchronization_points;
       if (pass + 1 == maximum_radix_passes && tuning.trace) { ++trace_readbacks; }
+      candidate_count = observed.candidate_starts;
     }
+    CUDF_EXPECTS(observed.candidate_starts == observed.candidate_ends,
+                 "Segmented string sort produced mismatched run endpoints");
     num_segments = observed.continuing_runs;
     continuing   = observed;
     if (num_segments > 1) {
