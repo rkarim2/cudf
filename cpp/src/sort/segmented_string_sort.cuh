@@ -1924,9 +1924,10 @@ void sorted_order(column_view const& input,
     auto const varying_bits = key_bits.any_set ^ key_bits.all_set;
     auto const begin_bit    = varying_bits == 0 ? 0 : cuda::std::countr_zero(varying_bits);
     auto const end_bit      = 64 - cuda::std::countl_zero(varying_bits);
-    if (varying_bits == 0 && pass + 1 < maximum_radix_passes) {
+    if (varying_bits == 0 && pass + 2 < maximum_radix_passes) {
       // One equal key across every active row often begins a long shared stretch (duplicates,
       // shared suffixes). Measuring it once skips the passes that would each re-prove one word.
+      // With two passes left, a short shared stretch is more likely than one worth the readback.
       // 0x7f7f7f7f exceeds every string length, so the memset stands in for "no bound yet".
       CUDF_CUDA_TRY(cudaMemsetAsync(shared_prefix.data(), 0x7f, sizeof(size_type), stream.get()));
       auto const launch_shared_prefix = [&]<typename Offset>() {
