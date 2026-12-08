@@ -698,6 +698,58 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
   accumulate_key_bits(all_set, any_set, bit_range);
 }
 
+/**
+ * @brief Reduces into `shared_prefix` the fewest leading bytes any active row shares with the
+ * first row of its run.
+ *
+ * Bytes before `byte_offset` are already known to match. Callers only skip passes when at least
+ * two more words match, so once any CTA disproves that, the rest exit without reading strings.
+ */
+template <typename Offset>
+CUDF_KERNEL void reduce_run_shared_prefix(Offset const* offsets,
+                                          char const* chars,
+                                          size_type const* indices,
+                                          size_type const* run_begins,
+                                          size_type const* run_ends,
+                                          size_type num_runs,
+                                          size_type valid_size,
+                                          size_type col_size,
+                                          size_type byte_offset,
+                                          size_type* shared_prefix)
+{
+  auto const observed = *static_cast<size_type volatile*>(shared_prefix);
+  if (__syncthreads_or(observed < byte_offset + 2 * radix_prefix_bytes)) { return; }
+  auto const position = static_cast<size_type>(cudf::detail::grid_1d::global_thread_id());
+  auto run_begin      = size_type{};
+  auto run_end        = size_type{};
+  auto shared         = maximum_string_size;
+  if (position < valid_size &&
+      find_containing_run(
+        position, run_begins, run_ends, num_runs, valid_size, run_begin, run_end) &&
+      position != run_begin) {
+    auto const chars_limit = offsets[col_size];
+    auto const lhs         = offsets[indices[run_begin]];
+    auto const rhs         = offsets[indices[position]];
+    auto const limit       = min(static_cast<size_type>(offsets[indices[run_begin] + 1] - lhs),
+                           static_cast<size_type>(offsets[indices[position] + 1] - rhs));
+    auto const cap   = min(limit, observed);
+    auto byte        = byte_offset;
+    for (; byte < cap; byte += radix_prefix_bytes) {
+      auto const lhs_word = load_prefix_word(chars, lhs + byte, limit - byte, chars_limit);
+      auto const rhs_word = load_prefix_word(chars, rhs + byte, limit - byte, chars_limit);
+      if (lhs_word != rhs_word) {
+        byte += cuda::std::countl_zero(lhs_word ^ rhs_word) / 8;
+        break;
+      }
+    }
+    shared = min(byte, limit);
+  }
+  using block_reduce = cub::BlockReduce<size_type, 256>;
+  __shared__ typename block_reduce::TempStorage storage;
+  auto const reduced = block_reduce(storage).Reduce(shared, cuda::minimum<>{});
+  if (threadIdx.x == 0 && reduced < maximum_string_size) { atomicMin(shared_prefix, reduced); }
+}
+
 struct valid_row_predicate {
   __device__ bool operator()(size_type row) const { return not strings.is_null(row); }
   column_device_view strings;
@@ -1728,6 +1780,7 @@ void sorted_order(column_view const& input,
   // Each pass resets these before use; initial values would only add host round trips.
   auto refinement = cudf::detail::device_scalar<refinement_counts>(stream, temp_mr);
   auto bit_range  = cudf::detail::device_scalar<key_bit_range>(stream, temp_mr);
+  auto shared_prefix = cudf::detail::device_scalar<size_type>(stream, temp_mr);
 
   auto* current_indices        = indices_a.data();
   auto* other_indices          = indices_b.data();
@@ -1748,8 +1801,9 @@ void sorted_order(column_view const& input,
   // This counts algorithm-visible workspace allocations rather than upstream pool growth. It makes
   // stage-to-stage buffer lifetime changes observable without replacing the caller's memory
   // resource.
-  auto allocation_count = size_type{15 + (null_indices.size() > 0 ? 1 : 0)};
+  auto allocation_count = size_type{16 + (null_indices.size() > 0 ? 1 : 0)};
   auto active_rows      = valid_size;
+  auto byte_offset      = size_type{0};
 
   for (size_type pass = 0; pass < maximum_radix_passes && num_segments > 0; ++pass) {
     auto const launch_keys = [&]<typename Offset>() {
@@ -1784,7 +1838,7 @@ void sorted_order(column_view const& input,
                              byte_counts,
                              valid_size,
                              size,
-                             pass * radix_prefix_bytes,
+                             byte_offset,
                              key_rows_per_block,
                              bit_range.data());
       }
@@ -1803,6 +1857,52 @@ void sorted_order(column_view const& input,
     auto const varying_bits = key_bits.any_set ^ key_bits.all_set;
     auto const begin_bit    = varying_bits == 0 ? 0 : cuda::std::countr_zero(varying_bits);
     auto const end_bit      = 64 - cuda::std::countl_zero(varying_bits);
+    if (varying_bits == 0 && pass + 1 < maximum_radix_passes) {
+      // One equal key across every active row often begins a long shared stretch (duplicates,
+      // shared suffixes). Measuring it once skips the passes that would each re-prove one word.
+      // 0x7f7f7f7f exceeds every string length, so the memset stands in for "no bound yet".
+      CUDF_CUDA_TRY(cudaMemsetAsync(shared_prefix.data(), 0x7f, sizeof(size_type), stream.get()));
+      auto const launch_shared_prefix = [&]<typename Offset>() {
+        reduce_run_shared_prefix<Offset>
+          <<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
+            offsets.head<Offset>() + input.offset(),
+            chars,
+            current_indices,
+            current_begins,
+            current_ends,
+            pass == 0 ? size_type{0} : num_segments,
+            valid_size,
+            size,
+            byte_offset,
+            shared_prefix.data());
+      };
+      if (offsets.type().id() == type_id::INT64) {
+        launch_shared_prefix.template operator()<int64_t>();
+      } else {
+        launch_shared_prefix.template operator()<size_type>();
+      }
+      auto const shared_bytes = shared_prefix.value(stream);
+      ++synchronization_points;
+      auto const next_offset = shared_bytes / radix_prefix_bytes * radix_prefix_bytes;
+      if (next_offset > byte_offset + radix_prefix_bytes) {
+        if (pass == 0) {
+          thrust::fill_n(exec, current_begins, 1, size_type{0});
+          thrust::fill_n(exec, current_ends, 1, valid_size);
+          continuing            = refinement_counts{};
+          continuing.large_runs = valid_size >= large_run_min ? 1 : 0;
+          continuing.large_ends[0] = valid_size;
+        }
+        if (tuning.trace) {
+          std::fprintf(stderr,
+                       "segmented-string-sort pass=%d shared-prefix=%d skip-to=%d\n",
+                       pass,
+                       shared_bytes,
+                       next_offset);
+        }
+        byte_offset = next_offset;
+        continue;
+      }
+    }
     auto const cub_storage_bytes_before = cub_temp_storage.size();
     // Reusing both pairs lets CUB avoid row-sized fixed-output scratch. Only valid_size keys are
     // exposed, so the original-row byte-count sidecar at the tail of keys_in remains untouched.
@@ -1978,7 +2078,7 @@ void sorted_order(column_view const& input,
                                              ordered_begins,
                                              ordered_ends,
                                              candidate_count,
-                                             pass * radix_prefix_bytes,
+                                             byte_offset,
                                              radix_run_min,
                                              last_pass,
                                              tuning.trace,
@@ -2043,6 +2143,7 @@ void sorted_order(column_view const& input,
     std::swap(current_begins, next_begins);
     std::swap(current_ends, next_ends);
     active_rows = observed.continuing_rows;
+    byte_offset += radix_prefix_bytes;
   }
 
   // Transfer the finish launch metadata together after refinement.
