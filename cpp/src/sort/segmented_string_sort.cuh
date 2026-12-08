@@ -103,15 +103,19 @@ struct refinement_counts {
   size_type large_ends[maximum_large_runs]{};
 };
 
-/// Empties segments of at least excluded_rows rows, which are sorted device-wide instead.
+/// Empties segments whose keys are all equal and those of at least excluded_rows rows, which are
+/// sorted device-wide instead.
 struct segment_end_excluding_large_runs {
   size_type const* begins;
   size_type const* ends;
+  std::uint8_t const* varies;
   size_type excluded_rows;
 
   __device__ size_type operator()(size_type segment) const
   {
-    return ends[segment] - begins[segment] >= excluded_rows ? begins[segment] : ends[segment];
+    return varies[segment] == 0 || ends[segment] - begins[segment] >= excluded_rows
+             ? begins[segment]
+             : ends[segment];
   }
 };
 
@@ -295,6 +299,7 @@ CUDF_KERNEL void mark_tied_run_endpoints(std::uint64_t const* sorted_keys,
                                          size_type const* previous_begins,
                                          size_type const* previous_ends,
                                          size_type previous_run_count,
+                                         std::uint8_t const* previous_varies,
                                          std::uint32_t* begin_words,
                                          std::uint32_t* end_words,
                                          refinement_counts* counts)
@@ -311,10 +316,18 @@ CUDF_KERNEL void mark_tied_run_endpoints(std::uint64_t const* sorted_keys,
                                              size,
                                              segment_begin,
                                              segment_end)) {
-    begins_tie = position + 1 < segment_end && sorted_keys[position] == sorted_keys[position + 1] &&
+    // The segmented sort leaves runs with one key unsorted, so their output keys are stale.
+    if (previous_run_count > 0 &&
+        previous_varies[find_run_slot(
+          position, previous_begins, previous_ends, previous_run_count)] == 0) {
+      begins_tie = position == segment_begin;
+      ends_tie   = position + 1 == segment_end;
+    } else {
+      begins_tie = position + 1 < segment_end && sorted_keys[position] == sorted_keys[position + 1] &&
                  (position == segment_begin || sorted_keys[position - 1] != sorted_keys[position]);
-    ends_tie = position > segment_begin && sorted_keys[position - 1] == sorted_keys[position] &&
-               (position + 1 == segment_end || sorted_keys[position] != sorted_keys[position + 1]);
+      ends_tie = position > segment_begin && sorted_keys[position - 1] == sorted_keys[position] &&
+                 (position + 1 == segment_end || sorted_keys[position] != sorted_keys[position + 1]);
+    }
   }
 
   auto const begin_bits = __ballot_sync(0xffff'ffffu, begins_tie);
@@ -662,7 +675,8 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
                                       size_type col_size,
                                       size_type byte_offset,
                                       size_type rows_per_block,
-                                      key_bit_range* bit_range)
+                                      key_bit_range* bit_range,
+                                      std::uint8_t* run_varies)
 {
   auto const block_begin = static_cast<size_type>(blockIdx.x) * rows_per_block;
   auto const block_rows  = min(rows_per_block, valid_size - block_begin);
@@ -699,12 +713,11 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
   auto any_set           = std::uint64_t{0};
   for (auto local_row = lane; local_row < block_rows; local_row += threads) {
     auto const position = block_begin + local_row;
-    if (num_runs > 0 && find_run_slot(position,
-                                      run_begins + first_run,
-                                      run_ends + first_run,
-                                      last_run - first_run) == invalid_index) {
-      continue;
-    }
+    auto const slot =
+      num_runs > 0
+        ? find_run_slot(position, run_begins + first_run, run_ends + first_run, last_run - first_run)
+        : invalid_index;
+    if (num_runs > 0 && slot == invalid_index) { continue; }
     auto const row       = block_indices[local_row];
     auto const row_begin = offsets[strings_offset + row];
     auto const row_end   = offsets[strings_offset + row + 1];
@@ -713,6 +726,18 @@ CUDF_KERNEL void make_subsequent_keys(Offset const* offsets,
     byte_counts[row] = static_cast<std::uint8_t>(min(radix_prefix_bytes + 1, remaining));
     auto const key   = load_prefix_word(chars, row_begin + byte_offset, remaining, chars_limit);
     keys[position]   = key;
+    // A run whose keys all match its first row's key is already sorted for this pass.
+    if (num_runs > 0 && run_varies[first_run + slot] == 0) {
+      auto const leader       = indices[run_begins[first_run + slot]];
+      auto const leader_begin = offsets[strings_offset + leader];
+      auto const leader_size  = offsets[strings_offset + leader + 1] - leader_begin;
+      auto const leader_key   = load_prefix_word(
+        chars,
+        leader_begin + byte_offset,
+        static_cast<size_type>(leader_size > byte_offset ? leader_size - byte_offset : Offset{0}),
+        chars_limit);
+      if (leader_key != key) { run_varies[first_run + slot] = 1; }
+    }
     all_set &= key;
     any_set |= key;
   }
@@ -1785,6 +1810,7 @@ void sorted_order(column_view const& input,
   auto ends_a   = rmm::device_uvector<size_type>(maximum_continuing_runs, stream, temp_mr);
   auto begins_b = rmm::device_uvector<size_type>(maximum_continuing_runs, stream, temp_mr);
   auto ends_b   = rmm::device_uvector<size_type>(maximum_continuing_runs, stream, temp_mr);
+  auto run_varies = rmm::device_uvector<std::uint8_t>(maximum_continuing_runs, stream, temp_mr);
 
   auto const endpoint_capacity = valid_size / 2;
   auto run_endpoints = rmm::device_uvector<size_type>(2 * endpoint_capacity, stream, temp_mr);
@@ -1829,7 +1855,7 @@ void sorted_order(column_view const& input,
   // This counts algorithm-visible workspace allocations rather than upstream pool growth. It makes
   // stage-to-stage buffer lifetime changes observable without replacing the caller's memory
   // resource.
-  auto allocation_count = size_type{17 + (null_indices.size() > 0 ? 1 : 0)};
+  auto allocation_count = size_type{18 + (null_indices.size() > 0 ? 1 : 0)};
   auto active_rows      = valid_size;
   auto byte_offset      = size_type{0};
 
@@ -1868,10 +1894,14 @@ void sorted_order(column_view const& input,
                              size,
                              byte_offset,
                              key_rows_per_block,
-                             bit_range.data());
+                             bit_range.data(),
+                             run_varies.data());
       }
     };
     bit_range.set_value_async(key_bit_range{}, stream);
+    if (pass > 0) {
+      CUDF_CUDA_TRY(cudaMemsetAsync(run_varies.data(), 0, num_segments, stream.get()));
+    }
     if (offsets.type().id() == type_id::INT64) {
       launch_keys.template operator()<int64_t>();
     } else {
@@ -1964,8 +1994,10 @@ void sorted_order(column_view const& input,
       if (radix_runs < num_segments) {
         auto const segment_ends = cudf::detail::make_counting_transform_iterator(
           size_type{0},
-          segment_end_excluding_large_runs{
-            current_begins, current_ends, radix_runs > 0 ? large_run_min : maximum_string_size});
+          segment_end_excluding_large_runs{current_begins,
+                                           current_ends,
+                                           run_varies.data(),
+                                           radix_runs > 0 ? large_run_min : maximum_string_size});
         segmented_key_sort(key_buffers,
                            value_buffers,
                            valid_size,
@@ -2010,6 +2042,7 @@ void sorted_order(column_view const& input,
       current_begins,
       current_ends,
       previous_run_count,
+      run_varies.data(),
       begin_words,
       end_words,
       refinement.data());
