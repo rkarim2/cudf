@@ -124,18 +124,6 @@ struct remaining_bounds {
   size_type maximum{};
 };
 
-/// Packs the tied-run begins (low half) and ends (high half) one bitmap word marks.
-struct endpoint_word_counts {
-  std::uint32_t const* begin_words;
-  std::uint32_t const* end_words;
-
-  __device__ std::uint64_t operator()(size_type word) const
-  {
-    return static_cast<std::uint64_t>(__popc(begin_words[word])) |
-           (static_cast<std::uint64_t>(__popc(end_words[word])) << 32);
-  }
-};
-
 struct combine_remaining_bounds {
   __host__ __device__ remaining_bounds operator()(remaining_bounds lhs, remaining_bounds rhs) const
   {
@@ -289,11 +277,36 @@ CUDF_KERNEL void reduce_run_remaining_lengths(remaining_length get_remaining,
   }
 }
 
+constexpr int mark_block_size       = 256;
+constexpr int mark_items_per_thread = 8;
+
+/// Endpoint counts a mark CTA publishes for its successors: begins, ends, then a status.
+struct endpoint_tile {
+  static constexpr int end_shift    = 31;
+  static constexpr int status_shift = 62;
+  static constexpr auto count_mask  = (std::uint64_t{1} << end_shift) - 1;
+
+  __device__ static std::uint64_t pack(size_type begins, size_type ends)
+  {
+    return static_cast<std::uint64_t>(begins) | (static_cast<std::uint64_t>(ends) << end_shift);
+  }
+  __device__ static size_type begins(std::uint64_t tile)
+  {
+    return static_cast<size_type>(tile & count_mask);
+  }
+  __device__ static size_type ends(std::uint64_t tile)
+  {
+    return static_cast<size_type>((tile >> end_shift) & count_mask);
+  }
+};
+
 /**
- * @brief Marks tied-run begins and ends in position bitmaps, one word per warp.
+ * @brief Lists tied-run begins and ends in position order.
  *
- * Bitmaps keep endpoints in position order, so scattering them by a scan of word popcounts lists
- * begins and ends already paired without sorting.
+ * Each CTA finds its output offsets by decoupled look-back over its predecessors' published
+ * endpoint counts, so begins and ends come out already paired without a sort or scan. Tile
+ * statuses alternate meaning with @p round parity: the previous round leaves every tile
+ * inclusive, which reads as not yet published in the next round, so tiles need no reset.
  */
 CUDF_KERNEL void mark_tied_run_endpoints(std::uint64_t const* sorted_keys,
                                          size_type size,
@@ -301,70 +314,131 @@ CUDF_KERNEL void mark_tied_run_endpoints(std::uint64_t const* sorted_keys,
                                          size_type const* previous_ends,
                                          size_type previous_run_count,
                                          std::uint8_t const* previous_varies,
-                                         std::uint32_t* begin_words,
-                                         std::uint32_t* end_words,
+                                         std::uint64_t* tiles,
+                                         int round,
+                                         size_type* begins,
+                                         size_type* ends,
+                                         remaining_bounds* bounds,
                                          refinement_counts* counts)
 {
-  auto const position = static_cast<size_type>(cudf::detail::grid_1d::global_thread_id());
-  auto segment_begin  = size_type{};
-  auto segment_end    = size_type{};
-  auto begins_tie     = false;
-  auto ends_tie       = false;
-  if (position < size && find_containing_run(position,
-                                             previous_begins,
-                                             previous_ends,
-                                             previous_run_count,
-                                             size,
-                                             segment_begin,
-                                             segment_end)) {
-    // The segmented sort leaves runs with one key unsorted, so their output keys are stale.
-    if (previous_run_count > 0 &&
-        previous_varies[find_run_slot(
-          position, previous_begins, previous_ends, previous_run_count)] == 0) {
-      begins_tie = position == segment_begin;
-      ends_tie   = position + 1 == segment_end;
-    } else {
-      begins_tie = position + 1 < segment_end && sorted_keys[position] == sorted_keys[position + 1] &&
-                 (position == segment_begin || sorted_keys[position - 1] != sorted_keys[position]);
-      ends_tie = position > segment_begin && sorted_keys[position - 1] == sorted_keys[position] &&
-                 (position + 1 == segment_end || sorted_keys[position] != sorted_keys[position + 1]);
+  constexpr int block_warps = mark_block_size / warp_size;
+  constexpr int tile_warps  = block_warps * mark_items_per_thread;
+  __shared__ std::uint64_t warp_counts[tile_warps];
+  __shared__ std::uint64_t block_offset;
+  auto const lane       = static_cast<int>(threadIdx.x % warp_size);
+  auto const warp       = static_cast<int>(threadIdx.x / warp_size);
+  auto const tile_begin = static_cast<int64_t>(blockIdx.x) * mark_block_size * mark_items_per_thread;
+  auto begin_mask       = 0u;
+  auto end_mask         = 0u;
+  for (auto item = 0; item < mark_items_per_thread; ++item) {
+    auto const row = tile_begin + item * mark_block_size + threadIdx.x;
+    auto const position = static_cast<size_type>(row);
+    auto segment_begin  = size_type{};
+    auto segment_end    = size_type{};
+    auto begins_tie     = false;
+    auto ends_tie       = false;
+    if (row < size && find_containing_run(position,
+                                          previous_begins,
+                                          previous_ends,
+                                          previous_run_count,
+                                          size,
+                                          segment_begin,
+                                          segment_end)) {
+      // The segmented sort leaves runs with one key unsorted, so their output keys are stale.
+      if (previous_run_count > 0 &&
+          previous_varies[find_run_slot(
+            position, previous_begins, previous_ends, previous_run_count)] == 0) {
+        begins_tie = position == segment_begin;
+        ends_tie   = position + 1 == segment_end;
+      } else {
+        begins_tie = position + 1 < segment_end &&
+                     sorted_keys[position] == sorted_keys[position + 1] &&
+                     (position == segment_begin || sorted_keys[position - 1] != sorted_keys[position]);
+        ends_tie = position > segment_begin && sorted_keys[position - 1] == sorted_keys[position] &&
+                   (position + 1 == segment_end || sorted_keys[position] != sorted_keys[position + 1]);
+      }
+    }
+    begin_mask |= static_cast<unsigned>(begins_tie) << item;
+    end_mask |= static_cast<unsigned>(ends_tie) << item;
+    auto const begin_bits = __ballot_sync(0xffff'ffffu, begins_tie);
+    auto const end_bits   = __ballot_sync(0xffff'ffffu, ends_tie);
+    if (lane == 0) {
+      warp_counts[item * block_warps + warp] =
+        endpoint_tile::pack(__popc(begin_bits), __popc(end_bits));
     }
   }
+  __syncthreads();
 
-  auto const begin_bits = __ballot_sync(0xffff'ffffu, begins_tie);
-  auto const end_bits   = __ballot_sync(0xffff'ffffu, ends_tie);
-  auto const word       = position / warp_size;
-  if (threadIdx.x % warp_size == 0 && word * warp_size < size) {
-    begin_words[word] = begin_bits;
-    end_words[word]   = end_bits;
-  }
-  auto const begin_total = __syncthreads_count(begins_tie);
-  auto const end_total   = __syncthreads_count(ends_tie);
-  if (threadIdx.x == 0 && begin_total + end_total > 0) {
-    atomicAdd(&counts->candidate_starts, begin_total);
-    atomicAdd(&counts->candidate_ends, end_total);
-  }
-}
+  if (warp == 0) {
+    // Each lane scans consecutive warp counts, in row order.
+    constexpr int per_lane = tile_warps / warp_size;
+    static_assert(per_lane * warp_size == tile_warps);
+    std::uint64_t local[per_lane];
+    auto total = std::uint64_t{};
+    for (auto i = 0; i < per_lane; ++i) {
+      local[i] = warp_counts[per_lane * lane + i];
+      total += local[i];
+    }
+    for (auto offset = 1; offset < warp_size; offset *= 2) {
+      auto const other = __shfl_up_sync(0xffff'ffffu, total, offset);
+      if (lane >= offset) { total += other; }
+    }
+    auto running = total;
+    for (auto i = per_lane - 1; i >= 0; --i) {
+      running -= local[i];
+      warp_counts[per_lane * lane + i] = running;
+    }
+    total = __shfl_sync(0xffff'ffffu, total, warp_size - 1);
 
-CUDF_KERNEL void scatter_tied_run_endpoints(std::uint32_t const* begin_words,
-                                            std::uint32_t const* end_words,
-                                            std::uint64_t const* word_offsets,
-                                            size_type num_words,
-                                            size_type* begins,
-                                            size_type* ends,
-                                            remaining_bounds* bounds)
-{
-  auto const word = static_cast<size_type>(cudf::detail::grid_1d::global_thread_id());
-  if (word >= num_words) { return; }
-  auto const offset = word_offsets[word];
-  auto begin_rank   = static_cast<size_type>(offset & 0xffff'ffffu);
-  auto end_rank     = static_cast<size_type>(offset >> 32);
-  for (auto bits = begin_words[word]; bits != 0; bits &= bits - 1) {
-    bounds[begin_rank]   = remaining_bounds{};
-    begins[begin_rank++] = word * warp_size + __ffs(bits) - 1;
+    auto const odd       = static_cast<std::uint64_t>(round & 1);
+    auto const partial   = (1 + 2 * odd) << endpoint_tile::status_shift;
+    auto const inclusive = (2 * (1 - odd)) << endpoint_tile::status_shift;
+    auto const status    = [&](std::uint64_t tile) { return tile & (std::uint64_t{3} << 62); };
+    auto* published      = reinterpret_cast<std::uint64_t volatile*>(tiles);
+    auto const tile      = static_cast<int>(blockIdx.x);
+    auto exclusive       = std::uint64_t{};
+    if (lane == 0) { published[tile] = total | (tile == 0 ? inclusive : partial); }
+    for (auto window = tile; window > 0; window -= warp_size) {
+      auto const predecessor = window - 1 - lane;
+      auto value             = predecessor >= 0 ? published[predecessor] : inclusive;
+      while (__any_sync(0xffff'ffffu, status(value) != partial && status(value) != inclusive)) {
+        if (status(value) != partial && status(value) != inclusive) { value = published[predecessor]; }
+      }
+      auto const done = __ballot_sync(0xffff'ffffu, status(value) == inclusive);
+      auto const last = done != 0 ? __ffs(done) - 1 : warp_size - 1;
+      auto sum        = lane <= last ? value & ~(std::uint64_t{3} << 62) : std::uint64_t{};
+      for (auto offset = warp_size / 2; offset > 0; offset /= 2) {
+        sum += __shfl_xor_sync(0xffff'ffffu, sum, offset);
+      }
+      exclusive += sum;
+      if (done != 0) { break; }
+    }
+    if (lane == 0) {
+      if (tile > 0) { published[tile] = (exclusive + total) | inclusive; }
+      block_offset = exclusive;
+      if (tile + 1 == static_cast<int>(gridDim.x)) {
+        counts->candidate_starts = endpoint_tile::begins(exclusive + total);
+        counts->candidate_ends   = endpoint_tile::ends(exclusive + total);
+      }
+    }
   }
-  for (auto bits = end_words[word]; bits != 0; bits &= bits - 1) {
-    ends[end_rank++] = word * warp_size + __ffs(bits);
+  __syncthreads();
+
+  auto const below = (1u << lane) - 1;
+  for (auto item = 0; item < mark_items_per_thread; ++item) {
+    auto const begins_tie = ((begin_mask >> item) & 1u) != 0;
+    auto const ends_tie   = ((end_mask >> item) & 1u) != 0;
+    auto const begin_bits = __ballot_sync(0xffff'ffffu, begins_tie);
+    auto const end_bits   = __ballot_sync(0xffff'ffffu, ends_tie);
+    auto const position =
+      static_cast<size_type>(tile_begin + item * mark_block_size + threadIdx.x);
+    auto const base = block_offset + warp_counts[item * block_warps + warp];
+    if (begins_tie) {
+      auto const rank = endpoint_tile::begins(base) + __popc(begin_bits & below);
+      bounds[rank]    = remaining_bounds{};
+      begins[rank]    = position;
+    }
+    if (ends_tie) { ends[endpoint_tile::ends(base) + __popc(end_bits & below)] = position + 1; }
   }
 }
 
@@ -1825,13 +1899,13 @@ void sorted_order(column_view const& input,
   auto run_endpoints = rmm::device_uvector<size_type>(2 * endpoint_capacity, stream, temp_mr);
   auto* run_begins   = run_endpoints.data();
   auto* run_ends     = endpoint_capacity > 0 ? run_begins + endpoint_capacity : run_begins;
-  // Begin and end bitmaps share the first words; the scan of their packed popcounts follows.
-  auto const endpoint_words = cudf::util::div_rounding_up_safe(valid_size, warp_size);
-  auto endpoint_bitmaps =
-    rmm::device_uvector<std::uint64_t>(2 * static_cast<std::size_t>(endpoint_words) + 1, stream, temp_mr);
-  auto* begin_words      = reinterpret_cast<std::uint32_t*>(endpoint_bitmaps.data());
-  auto* end_words        = begin_words + endpoint_words;
-  auto* endpoint_offsets = endpoint_bitmaps.data() + endpoint_words;
+  auto const mark_tiles = std::max(
+    size_type{1},
+    cudf::util::div_rounding_up_safe(valid_size, size_type{mark_block_size * mark_items_per_thread}));
+  auto endpoint_tiles = rmm::device_uvector<std::uint64_t>(mark_tiles, stream, temp_mr);
+  CUDF_CUDA_TRY(cudaMemsetAsync(
+    endpoint_tiles.data(), 0, endpoint_tiles.size() * sizeof(std::uint64_t), stream.get()));
+  auto mark_round = 0;
 
   // Every recorded final segment contains at least two rows, so half the row count is a tight
   // upper bound.
@@ -2046,15 +2120,23 @@ void sorted_order(column_view const& input,
 
     refinement.set_value_async(refinement_counts{}, stream);
     auto const previous_run_count = pass == 0 ? size_type{0} : num_segments;
-    mark_tied_run_endpoints<<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
+    // A run can span the entire column. Tiling distributes its length proof across blocks instead
+    // of making one classification block walk millions of rows. The unsorted key buffer is dead
+    // until the next extraction, so its storage holds these two-word bounds without allocation.
+    static_assert(sizeof(remaining_bounds) == sizeof(std::uint64_t));
+    auto* bounds = reinterpret_cast<remaining_bounds*>(key_buffers.Alternate());
+    mark_tied_run_endpoints<<<mark_tiles, mark_block_size, 0, stream.get()>>>(
       sorted_keys,
       valid_size,
       current_begins,
       current_ends,
       previous_run_count,
       run_varies.data(),
-      begin_words,
-      end_words,
+      endpoint_tiles.data(),
+      mark_round++,
+      run_begins,
+      run_ends,
+      bounds,
       refinement.data());
     CUDF_CUDA_TRY(cudaGetLastError());
 
@@ -2068,32 +2150,6 @@ void sorted_order(column_view const& input,
       candidate_count = observed.candidate_starts;
     }
     if (candidate_count > 0) {
-      auto const word_counts = cudf::detail::make_counting_transform_iterator(
-        size_type{0}, endpoint_word_counts{begin_words, end_words});
-      std::size_t scan_bytes = 0;
-      CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
-        nullptr, scan_bytes, word_counts, endpoint_offsets, endpoint_words, stream.get()));
-      if (scan_bytes > cub_temp_storage.size()) {
-        cub_temp_storage = rmm::device_buffer(scan_bytes, stream, temp_mr);
-        ++allocation_count;
-      }
-      CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(cub_temp_storage.data(),
-                                                  scan_bytes,
-                                                  word_counts,
-                                                  endpoint_offsets,
-                                                  endpoint_words,
-                                                  stream.get()));
-      // A run can span the entire column. Tiling distributes its length proof across blocks instead
-      // of making one classification block walk millions of rows. Prefix keys are dead
-      // until the next extraction, so their storage holds these two-word bounds without allocation.
-      static_assert(sizeof(remaining_bounds) == sizeof(std::uint64_t));
-      auto* bounds           = reinterpret_cast<remaining_bounds*>(keys_in.data());
-      auto const word_config = cudf::detail::grid_1d{endpoint_words, 256};
-      scatter_tied_run_endpoints<<<word_config.num_blocks,
-                                   word_config.num_threads_per_block,
-                                   0,
-                                   stream.get()>>>(
-        begin_words, end_words, endpoint_offsets, endpoint_words, run_begins, run_ends, bounds);
       auto const bounds_config = cudf::detail::grid_1d{valid_size, 256, 4};
       reduce_run_remaining_lengths<<<bounds_config.num_blocks,
                                      bounds_config.num_threads_per_block,
