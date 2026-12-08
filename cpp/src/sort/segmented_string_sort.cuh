@@ -1440,6 +1440,7 @@ CUDF_KERNEL void mark_rle_distinct_flat(size_type const* indices,
                                         size_type const* run_flat_offsets,
                                         size_type num_segments,
                                         size_type total_finish_rows,
+                                        size_type col_size,
                                         Offset const* offsets,
                                         char const* chars,
                                         size_type* flat_pre_rle_rows,
@@ -1497,13 +1498,19 @@ CUDF_KERNEL void mark_rle_distinct_flat(size_type const* indices,
     auto const rhs_begin = offsets[row];
     auto const lhs_len   = static_cast<size_type>(offsets[prev_row + 1] - lhs_begin);
     auto const rhs_len   = static_cast<size_type>(offsets[row + 1] - rhs_begin);
-    bool equal           = (lhs_len == rhs_len);
-    if (equal && lhs_len > known_prefix) {
-      auto const rem    = lhs_len - known_prefix;
-      auto const* p_lhs = chars + lhs_begin + known_prefix;
-      auto const* p_rhs = chars + rhs_begin + known_prefix;
-      equal             = (p_lhs[0] == p_rhs[0]) &&
-              (rem == 1 || string_view{p_lhs + 1, rem - 1}.compare(p_rhs + 1, rem - 1) == 0);
+    // Most distinct neighbours differ in their first unproven byte, which one load settles.
+    bool equal = lhs_len == rhs_len && (lhs_len <= known_prefix ||
+                                        chars[lhs_begin + known_prefix] == chars[rhs_begin + known_prefix]);
+    if (lhs_len - known_prefix > radix_prefix_bytes) {
+      auto const chars_limit = offsets[col_size];
+      for (auto byte = known_prefix; equal && byte < lhs_len; byte += radix_prefix_bytes) {
+        equal = load_prefix_word(chars, lhs_begin + byte, lhs_len - byte, chars_limit) ==
+                load_prefix_word(chars, rhs_begin + byte, lhs_len - byte, chars_limit);
+      }
+    } else {
+      for (auto byte = known_prefix + 1; equal && byte < lhs_len; ++byte) {
+        equal = chars[lhs_begin + byte] == chars[rhs_begin + byte];
+      }
     }
     distinct_flags[flat_idx] = equal ? size_type{0} : size_type{1};
   }
@@ -2393,6 +2400,7 @@ void sorted_order(column_view const& input,
                                                          run_flat_offsets.data(),
                                                          finish.segments,
                                                          finish.rows,
+                                                         size,
                                                          typed_offsets,
                                                          chars,
                                                          flat_pre_rle_rows.data(),
