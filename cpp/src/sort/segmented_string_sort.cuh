@@ -803,6 +803,72 @@ __device__ bool stable_string_less(comparison_value lhs,
   return stable_valid_string_less<ascending>(lhs, rhs, known_prefix_bytes, offsets, chars);
 }
 
+/**
+ * @brief Advances a segment's proven prefix past every 8-byte word its rows share.
+ *
+ * Bitonic comparisons that tie on the cached key reread the tail from global memory. When every
+ * row of a segment caches the same key and continues past it, those bytes cannot order the rows,
+ * so the cached key moves to the next word instead. `all_share` must be a group-wide vote.
+ */
+template <typename Offset, typename LeaderKey, typename AllShare>
+__device__ inline comparison_value advance_shared_prefix(comparison_value value,
+                                                         size_type& known_prefix_bytes,
+                                                         Offset chars_limit,
+                                                         Offset const* offsets,
+                                                         char const* chars,
+                                                         LeaderKey leader_key,
+                                                         AllShare all_share)
+{
+  while (true) {
+    auto const leader = leader_key(value.sfx_key);
+    if (!all_share(value.row == invalid_index ||
+                   (value.sfx_key == leader && value.bytes > radix_prefix_bytes))) {
+      return value;
+    }
+    known_prefix_bytes += radix_prefix_bytes;
+    value = load_comparison_value(value.row, known_prefix_bytes, chars_limit, offsets, chars);
+  }
+}
+
+template <typename Offset>
+__device__ inline comparison_value advance_shared_prefix_warp(comparison_value value,
+                                                              size_type& known_prefix_bytes,
+                                                              Offset chars_limit,
+                                                              Offset const* offsets,
+                                                              char const* chars)
+{
+  return advance_shared_prefix(
+    value,
+    known_prefix_bytes,
+    chars_limit,
+    offsets,
+    chars,
+    [](std::uint64_t key) { return __shfl_sync(0xffffffffu, key, 0); },
+    [](bool share) { return __all_sync(0xffffffffu, share); });
+}
+
+template <typename Offset>
+__device__ inline comparison_value advance_shared_prefix_cta(comparison_value value,
+                                                             size_type& known_prefix_bytes,
+                                                             Offset chars_limit,
+                                                             Offset const* offsets,
+                                                             char const* chars)
+{
+  __shared__ std::uint64_t leader;
+  return advance_shared_prefix(
+    value,
+    known_prefix_bytes,
+    chars_limit,
+    offsets,
+    chars,
+    [&](std::uint64_t key) {
+      if (threadIdx.x == 0) { leader = key; }
+      __syncthreads();
+      return leader;
+    },
+    [](bool share) { return __syncthreads_and(share) != 0; });
+}
+
 struct alignas(16) finish_chunk_descriptor {
   size_type seg_begin;
   size_type seg_end;
@@ -888,15 +954,16 @@ CUDF_KERNEL __launch_bounds__(256) void bitonic_sort_warp_segments(
   auto const length = final_ends[seg] - begin;
   if (length <= 1 || length > warp_size) { return; }
 
-  auto const lane               = static_cast<size_type>(threadIdx.x & (warp_size - 1));
-  auto const known_prefix_bytes = final_prefix_bytes[seg];
-  auto const chars_limit        = offsets[col_size];
-  auto my_val                   = load_comparison_value(
+  auto const lane         = static_cast<size_type>(threadIdx.x & (warp_size - 1));
+  auto known_prefix_bytes = final_prefix_bytes[seg];
+  auto const chars_limit  = offsets[col_size];
+  auto my_val             = load_comparison_value(
     lane < length ? indices[begin + lane] : invalid_index,
     known_prefix_bytes,
     chars_limit,
     offsets,
     chars);
+  my_val = advance_shared_prefix_warp(my_val, known_prefix_bytes, chars_limit, offsets, chars);
   for (size_type sequence = 2; (sequence >> 1) < length; sequence <<= 1) {
     for (size_type stride = sequence >> 1; stride > 0; stride >>= 1) {
       my_val = bitonic_step_warp<ascending>(
@@ -964,7 +1031,7 @@ CUDF_KERNEL __launch_bounds__(comparison_chunk_size, 2) void bitonic_sort_single
   auto const lane               = static_cast<size_type>(threadIdx.x);
   auto const begin              = final_begins[seg];
   auto const length             = final_ends[seg] - begin;
-  auto const known_prefix_bytes = final_prefix_bytes[seg];
+  auto known_prefix_bytes       = final_prefix_bytes[seg];
   auto const chars_limit        = offsets[col_size];
   auto my_val                   = load_comparison_value(
     lane < length ? indices[begin + lane] : invalid_index,
@@ -972,6 +1039,7 @@ CUDF_KERNEL __launch_bounds__(comparison_chunk_size, 2) void bitonic_sort_single
     chars_limit,
     offsets,
     chars);
+  my_val = advance_shared_prefix_cta(my_val, known_prefix_bytes, chars_limit, offsets, chars);
   my_val = bitonic_sort_cta<ascending>(
     my_val, values, length, lane, known_prefix_bytes, offsets, chars);
   if (lane < length) { indices[begin + lane] = my_val.row; }
@@ -996,14 +1064,19 @@ CUDF_KERNEL __launch_bounds__(comparison_chunk_size, 2) void bitonic_sort_finish
   auto const begin       = desc.seg_begin + desc.chunk_idx * comparison_chunk_size;
   auto const length      = min(comparison_chunk_size, desc.seg_end - begin);
   auto const chars_limit = offsets[col_size];
-  auto my_val            = load_comparison_value(
+  auto known_prefix_bytes = desc.prefix_bytes;
+  auto my_val             = load_comparison_value(
     lane < length ? primary_indices[begin + lane] : invalid_index,
-    desc.prefix_bytes,
+    known_prefix_bytes,
     chars_limit,
     offsets,
     chars);
+  // Merged chunks compare cached keys across chunks, so only lone chunks may advance the prefix.
+  if (chunk_count == 1) {
+    my_val = advance_shared_prefix_cta(my_val, known_prefix_bytes, chars_limit, offsets, chars);
+  }
   my_val = bitonic_sort_cta<ascending>(
-    my_val, values, length, lane, desc.prefix_bytes, offsets, chars);
+    my_val, values, length, lane, known_prefix_bytes, offsets, chars);
   if (lane < length) {
     auto const num_passes = merge_passes_for_chunks(chunk_count);
     auto* dst_rows        = (num_passes & 1) ? alternate_indices : primary_indices;
