@@ -68,7 +68,6 @@ constexpr size_type shuffle_pipeline_stages = 2;
 // the largest run has at least large_run_min rows per such run.
 constexpr size_type large_run_min      = 4096;
 constexpr size_type maximum_large_runs = 8;
-constexpr size_type endpoint_radix_min = 16384;
 
 __device__ constexpr std::uint64_t byte_swap(std::uint64_t value)
 {
@@ -121,13 +120,15 @@ struct remaining_bounds {
   size_type maximum{};
 };
 
-struct endpoint_offset {
-  size_type stride;
-  size_type offset;
+/// Packs the tied-run begins (low half) and ends (high half) one bitmap word marks.
+struct endpoint_word_counts {
+  std::uint32_t const* begin_words;
+  std::uint32_t const* end_words;
 
-  __host__ __device__ size_type operator()(size_type segment) const
+  __device__ std::uint64_t operator()(size_type word) const
   {
-    return segment * stride + offset;
+    return static_cast<std::uint64_t>(__popc(begin_words[word])) |
+           (static_cast<std::uint64_t>(__popc(end_words[word])) << 32);
   }
 };
 
@@ -283,13 +284,19 @@ CUDF_KERNEL void reduce_run_remaining_lengths(remaining_length get_remaining,
   }
 }
 
+/**
+ * @brief Marks tied-run begins and ends in position bitmaps, one word per warp.
+ *
+ * Bitmaps keep endpoints in position order, so scattering them by a scan of word popcounts lists
+ * begins and ends already paired without sorting.
+ */
 CUDF_KERNEL void mark_tied_run_endpoints(std::uint64_t const* sorted_keys,
                                          size_type size,
                                          size_type const* previous_begins,
                                          size_type const* previous_ends,
                                          size_type previous_run_count,
-                                         size_type* candidate_begins,
-                                         size_type* candidate_ends,
+                                         std::uint32_t* begin_words,
+                                         std::uint32_t* end_words,
                                          refinement_counts* counts)
 {
   auto const position = static_cast<size_type>(cudf::detail::grid_1d::global_thread_id());
@@ -310,25 +317,39 @@ CUDF_KERNEL void mark_tied_run_endpoints(std::uint64_t const* sorted_keys,
                (position + 1 == segment_end || sorted_keys[position] != sorted_keys[position + 1]);
   }
 
-  if (!__syncthreads_or(begins_tie || ends_tie)) { return; }
-  // One atomic pair per CTA: begin counts in the low 16 bits, end counts in the high 16 bits.
-  using block_scan = cub::BlockScan<size_type, 256>;
-  __shared__ typename block_scan::TempStorage scan_storage;
-  __shared__ size_type begin_base;
-  __shared__ size_type end_base;
-  auto offsets = size_type{};
-  auto totals  = size_type{};
-  block_scan(scan_storage)
-    .ExclusiveSum(static_cast<size_type>(begins_tie) | (static_cast<size_type>(ends_tie) << 16),
-                  offsets,
-                  totals);
-  if (threadIdx.x == 0) {
-    begin_base = atomicAdd(&counts->candidate_starts, totals & 0xffff);
-    end_base   = atomicAdd(&counts->candidate_ends, totals >> 16);
+  auto const begin_bits = __ballot_sync(0xffff'ffffu, begins_tie);
+  auto const end_bits   = __ballot_sync(0xffff'ffffu, ends_tie);
+  auto const word       = position / warp_size;
+  if (threadIdx.x % warp_size == 0 && word * warp_size < size) {
+    begin_words[word] = begin_bits;
+    end_words[word]   = end_bits;
   }
-  __syncthreads();
-  if (begins_tie) { candidate_begins[begin_base + (offsets & 0xffff)] = position; }
-  if (ends_tie) { candidate_ends[end_base + (offsets >> 16)] = position + 1; }
+  auto const begin_total = __syncthreads_count(begins_tie);
+  auto const end_total   = __syncthreads_count(ends_tie);
+  if (threadIdx.x == 0 && begin_total + end_total > 0) {
+    atomicAdd(&counts->candidate_starts, begin_total);
+    atomicAdd(&counts->candidate_ends, end_total);
+  }
+}
+
+CUDF_KERNEL void scatter_tied_run_endpoints(std::uint32_t const* begin_words,
+                                            std::uint32_t const* end_words,
+                                            std::uint64_t const* word_offsets,
+                                            size_type num_words,
+                                            size_type* begins,
+                                            size_type* ends)
+{
+  auto const word = static_cast<size_type>(cudf::detail::grid_1d::global_thread_id());
+  if (word >= num_words) { return; }
+  auto const offset = word_offsets[word];
+  auto begin_rank   = static_cast<size_type>(offset & 0xffff'ffffu);
+  auto end_rank     = static_cast<size_type>(offset >> 32);
+  for (auto bits = begin_words[word]; bits != 0; bits &= bits - 1) {
+    begins[begin_rank++] = word * warp_size + __ffs(bits) - 1;
+  }
+  for (auto bits = end_words[word]; bits != 0; bits &= bits - 1) {
+    ends[end_rank++] = word * warp_size + __ffs(bits);
+  }
 }
 
 template <bool eliminate_exact_duplicates>
@@ -1769,6 +1790,13 @@ void sorted_order(column_view const& input,
   auto run_endpoints = rmm::device_uvector<size_type>(2 * endpoint_capacity, stream, temp_mr);
   auto* run_begins   = run_endpoints.data();
   auto* run_ends     = endpoint_capacity > 0 ? run_begins + endpoint_capacity : run_begins;
+  // Begin and end bitmaps share the first words; the scan of their packed popcounts follows.
+  auto const endpoint_words = cudf::util::div_rounding_up_safe(valid_size, warp_size);
+  auto endpoint_bitmaps =
+    rmm::device_uvector<std::uint64_t>(2 * static_cast<std::size_t>(endpoint_words) + 1, stream, temp_mr);
+  auto* begin_words      = reinterpret_cast<std::uint32_t*>(endpoint_bitmaps.data());
+  auto* end_words        = begin_words + endpoint_words;
+  auto* endpoint_offsets = endpoint_bitmaps.data() + endpoint_words;
 
   // Every recorded final segment contains at least two rows, so half the row count is a tight
   // upper bound.
@@ -1801,7 +1829,7 @@ void sorted_order(column_view const& input,
   // This counts algorithm-visible workspace allocations rather than upstream pool growth. It makes
   // stage-to-stage buffer lifetime changes observable without replacing the caller's memory
   // resource.
-  auto allocation_count = size_type{16 + (null_indices.size() > 0 ? 1 : 0)};
+  auto allocation_count = size_type{17 + (null_indices.size() > 0 ? 1 : 0)};
   auto active_rows      = valid_size;
   auto byte_offset      = size_type{0};
 
@@ -1982,8 +2010,8 @@ void sorted_order(column_view const& input,
       current_begins,
       current_ends,
       previous_run_count,
-      run_begins,
-      run_ends,
+      begin_words,
+      end_words,
       refinement.data());
     CUDF_CUDA_TRY(cudaGetLastError());
 
@@ -1995,60 +2023,27 @@ void sorted_order(column_view const& input,
     if (candidate_count > 0) {
       auto* ordered_begins = run_begins;
       auto* ordered_ends   = run_ends;
-      if (candidate_count >= endpoint_radix_min) {
-        // The batched sort below gives each endpoint list one CTA. Many endpoints sort faster
-        // device-wide on just the bits a row position needs.
-        ordered_begins            = reinterpret_cast<size_type*>(keys_out.data());
-        ordered_ends              = ordered_begins + endpoint_capacity;
-        auto const end_bit        = cuda::std::bit_width(static_cast<std::uint32_t>(valid_size));
-        auto const sort_positions = [&](size_type const* positions, size_type* sorted) {
-          std::size_t bytes = 0;
-          CUDF_CUDA_TRY(cub::DeviceRadixSort::SortKeys(
-            nullptr, bytes, positions, sorted, candidate_count, 0, end_bit, stream.get()));
-          if (bytes > cub_temp_storage.size()) {
-            cub_temp_storage = rmm::device_buffer(bytes, stream, temp_mr);
-            ++allocation_count;
-          }
-          CUDF_CUDA_TRY(cub::DeviceRadixSort::SortKeys(cub_temp_storage.data(),
-                                                       bytes,
-                                                       positions,
-                                                       sorted,
-                                                       candidate_count,
-                                                       0,
-                                                       end_bit,
-                                                       stream.get()));
-        };
-        sort_positions(run_begins, ordered_begins);
-        sort_positions(run_ends, ordered_ends);
-      } else if (candidate_count > 1) {
-        // Disjoint runs have the same begin/end order. Batching their independent endpoint sorts
-        // matches the source pipeline and avoids two separate sorting workspaces and launches.
-        // Prefix keys are dead after endpoint detection, so a key buffer holds the output.
-        ordered_begins    = reinterpret_cast<size_type*>(keys_out.data());
-        ordered_ends      = ordered_begins + endpoint_capacity;
-        auto const begins = cudf::detail::make_counting_transform_iterator(
-          size_type{0}, endpoint_offset{endpoint_capacity, 0});
-        auto const ends = cudf::detail::make_counting_transform_iterator(
-          size_type{0}, endpoint_offset{endpoint_capacity, candidate_count});
-        std::size_t endpoint_sort_bytes = 0;
-        auto const sort_endpoints       = [&](void* storage) {
-          return cub::DeviceSegmentedSort::SortKeys(storage,
-                                                    endpoint_sort_bytes,
-                                                    run_endpoints.data(),
-                                                    ordered_begins,
-                                                    2 * endpoint_capacity,
-                                                    2,
-                                                    begins,
-                                                    ends,
-                                                    stream.get());
-        };
-        CUDF_CUDA_TRY(sort_endpoints(nullptr));
-        if (endpoint_sort_bytes > cub_temp_storage.size()) {
-          cub_temp_storage = rmm::device_buffer(endpoint_sort_bytes, stream, temp_mr);
-          ++allocation_count;
-        }
-        CUDF_CUDA_TRY(sort_endpoints(cub_temp_storage.data()));
+      auto const word_counts = cudf::detail::make_counting_transform_iterator(
+        size_type{0}, endpoint_word_counts{begin_words, end_words});
+      std::size_t scan_bytes = 0;
+      CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
+        nullptr, scan_bytes, word_counts, endpoint_offsets, endpoint_words, stream.get()));
+      if (scan_bytes > cub_temp_storage.size()) {
+        cub_temp_storage = rmm::device_buffer(scan_bytes, stream, temp_mr);
+        ++allocation_count;
       }
+      CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveSum(cub_temp_storage.data(),
+                                                  scan_bytes,
+                                                  word_counts,
+                                                  endpoint_offsets,
+                                                  endpoint_words,
+                                                  stream.get()));
+      auto const word_config = cudf::detail::grid_1d{endpoint_words, 256};
+      scatter_tied_run_endpoints<<<word_config.num_blocks,
+                                   word_config.num_threads_per_block,
+                                   0,
+                                   stream.get()>>>(
+        begin_words, end_words, endpoint_offsets, endpoint_words, run_begins, run_ends);
       // A run can span the entire column. Tiling distributes its length proof across blocks instead
       // of making one classification block walk millions of rows. Prefix keys are dead
       // until the next extraction, so their storage holds these two-word bounds without allocation.
